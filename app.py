@@ -1,4 +1,3 @@
-
 import streamlit as st
 import yfinance as yf
 import pandas as pd
@@ -29,10 +28,9 @@ MARKETS = {
 
 st.title("📈 LOPEZ FX AI")
 st.caption("Your personal market analysis assistant")
-
 st.warning(
-    "Analysis tool only. Market data may be delayed or unavailable. "
-    "XAUUSD uses gold futures (GC=F) as a proxy, not spot gold."
+    "Educational analysis only. Data may be delayed. "
+    "XAUUSD uses gold futures (GC=F), not spot gold."
 )
 
 @st.cache_data(ttl=300)
@@ -55,6 +53,7 @@ def analyze(symbol):
         return None
 
     data = data.copy()
+
     data["EMA20"] = data["Close"].ewm(span=20).mean()
     data["EMA50"] = data["Close"].ewm(span=50).mean()
 
@@ -64,8 +63,10 @@ def analyze(symbol):
 
     avg_gain = gain.rolling(14).mean()
     avg_loss = loss.rolling(14).mean()
+
     rs = avg_gain / avg_loss.replace(0, float("nan"))
     data["RSI"] = 100 - (100 / (1 + rs))
+    data["RSI"] = data["RSI"].fillna(50)
 
     high_low = data["High"] - data["Low"]
     high_close = (data["High"] - data["Close"].shift()).abs()
@@ -84,9 +85,35 @@ def analyze(symbol):
     rsi = float(last["RSI"])
     atr = float(last["ATR"])
 
-    if pd.isna(rsi) or pd.isna(atr) or atr <= 0:
+    if pd.isna(atr) or atr <= 0:
         return None
 
+    # Trend direction
+    if ema20 > ema50 and price > ema20:
+        trend = "BULLISH"
+    elif ema20 < ema50 and price < ema20:
+        trend = "BEARISH"
+    else:
+        trend = "SIDEWAYS"
+
+    # RSI interpretation
+    if rsi >= 70:
+        rsi_status = "OVERBOUGHT"
+    elif rsi <= 30:
+        rsi_status = "OVERSOLD"
+    elif rsi > 50:
+        rsi_status = "BULLISH MOMENTUM"
+    elif rsi < 50:
+        rsi_status = "BEARISH MOMENTUM"
+    else:
+        rsi_status = "NEUTRAL"
+
+    # Support and resistance from recent candles
+    recent = data.tail(20)
+    support = float(recent["Low"].min())
+    resistance = float(recent["High"].max())
+
+    # Signal
     if ema20 > ema50 and rsi > 50 and rsi < 70:
         signal = "BUY"
         sl = price - 1.5 * atr
@@ -103,9 +130,52 @@ def analyze(symbol):
         tp1 = None
         tp2 = None
 
+    # Signal strength from indicator agreement
+    score = 0
+    if ema20 > ema50 and signal == "BUY":
+        score += 1
+    if ema20 < ema50 and signal == "SELL":
+        score += 1
+    if signal == "BUY" and price > ema20:
+        score += 1
+    if signal == "SELL" and price < ema20:
+        score += 1
+    if signal == "BUY" and 55 <= rsi < 70:
+        score += 1
+    if signal == "SELL" and 30 < rsi <= 45:
+        score += 1
+
+    if signal == "WAIT":
+        strength = "NO CLEAR SIGNAL"
+    elif score >= 3:
+        strength = "STRONG"
+    elif score == 2:
+        strength = "MEDIUM"
+    else:
+        strength = "WEAK"
+
+    # Explanation
+    reasons = []
+    reasons.append("Trend: " + trend)
+    reasons.append("RSI: " + rsi_status)
+    reasons.append(
+        "EMA20 is above EMA50"
+        if ema20 > ema50 else
+        "EMA20 is below EMA50"
+        if ema20 < ema50 else
+        "EMAs are close together"
+    )
+
+    if signal == "BUY":
+        explanation = "BUY because bullish EMA direction and RSI conditions agree."
+    elif signal == "SELL":
+        explanation = "SELL because bearish EMA direction and RSI conditions agree."
+    else:
+        explanation = "WAIT because the indicators do not show a clear entry."
+
     age_hours = (
         datetime.now(timezone.utc)
-        - data.index[-1].to_pydatetime().replace(tzinfo=timezone.utc)
+        - data.index[-1].to_pydatetime().astimezone(timezone.utc)
     ).total_seconds() / 3600
 
     status = "FRESH" if age_hours <= 2 else "OLD DATA"
@@ -114,8 +184,13 @@ def analyze(symbol):
         "signal": signal,
         "price": price,
         "rsi": rsi,
-        "ema20": ema20,
-        "ema50": ema50,
+        "rsi_status": rsi_status,
+        "trend": trend,
+        "support": support,
+        "resistance": resistance,
+        "strength": strength,
+        "explanation": explanation,
+        "reasons": reasons,
         "entry": price,
         "stop_loss": sl,
         "tp1": tp1,
@@ -153,27 +228,25 @@ with tab1:
         )
 
         answer = (
-            "I'm your LOPEZ FX assistant. I can explain forex concepts, "
-            "technical indicators and risk management. For a market scan, "
-            "open the Trading Terminal tab. This first version does not yet "
-            "have a connected language model, so my chat replies are limited."
+            "I can help explain forex concepts, indicators and risk management. "
+            "Use the Trading Terminal to scan markets."
         )
 
         if "risk" in question.lower():
             answer = (
-                "Risk management matters. Consider risking only a small "
-                "amount per trade, always use a stop loss, and test strategies "
-                "on a demo account first."
+                "Always protect your capital. Use a stop loss and test "
+                "strategies on a demo account before risking real money."
             )
         elif "rsi" in question.lower():
             answer = (
-                "RSI measures momentum. Readings above 70 are often called "
-                "overbought and below 30 oversold. RSI should not be used alone."
+                "RSI above 70 is often called overbought. "
+                "RSI below 30 is often called oversold. "
+                "RSI should not be used alone."
             )
         elif "ema" in question.lower():
             answer = (
-                "EMA is a moving average that gives more weight to recent prices. "
-                "Traders sometimes use EMA20 and EMA50 to study market direction."
+                "EMA20 and EMA50 help study market direction. "
+                "EMA20 above EMA50 can indicate bullish momentum."
             )
 
         st.session_state.messages.append(
@@ -191,7 +264,7 @@ with tab2:
             result = analyze(MARKETS[selected])
 
         if result is None:
-            st.error("Market data unavailable. Please try again later.")
+            st.error("Market data unavailable. Try again later.")
         else:
             st.session_state["last_result"] = result
             st.session_state["last_market"] = selected
@@ -201,16 +274,34 @@ with tab2:
         market = st.session_state["last_market"]
 
         st.subheader(market)
-        st.metric("Signal", result["signal"])
-        st.metric("Latest price", f'{result["price"]:.5f}')
+
+        st.metric("SIGNAL", result["signal"])
+        st.metric("LATEST PRICE", f'{result["price"]:.5f}')
         st.metric("RSI", f'{result["rsi"]:.2f}')
 
+        st.write("### Market direction")
+        st.write(result["trend"])
+
+        st.write("### RSI interpretation")
+        st.write(result["rsi_status"])
+
+        st.write("### Signal strength")
+        st.write(result["strength"])
+
+        st.write("### Support and resistance")
+        st.write(f'Support: {result["support"]:.5f}')
+        st.write(f'Resistance: {result["resistance"]:.5f}')
+
+        st.write("### Why this signal?")
+        st.info(result["explanation"])
+        for reason in result["reasons"]:
+            st.write("• " + reason)
+
         if result["status"] == "FRESH":
-            st.success(f'Data status: {result["status"]}')
+            st.success("Data status: FRESH")
         else:
             st.error(
-                f'Data status: {result["status"]} '
-                f'({result["age"]:.1f} hours old)'
+                f'Data status: OLD DATA ({result["age"]:.1f} hours old)'
             )
 
         if result["signal"] != "WAIT":
@@ -219,7 +310,7 @@ with tab2:
             st.write(f'**Take Profit 1:** {result["tp1"]:.5f}')
             st.write(f'**Take Profit 2:** {result["tp2"]:.5f}')
         else:
-            st.info("No clear signal from these indicators.")
+            st.info("No clear entry. Waiting is safer than forcing a trade.")
 
         st.line_chart(
             result["chart"][["Close", "EMA20", "EMA50"]]
@@ -239,26 +330,32 @@ with tab2:
                 rows.append({
                     "Market": name,
                     "Signal": result["signal"],
+                    "Trend": result["trend"],
                     "Price": result["price"],
                     "RSI": round(result["rsi"], 2),
-                    "Data status": result["status"],
-                    "Age (hours)": round(result["age"], 1)
+                    "RSI Status": result["rsi_status"],
+                    "Strength": result["strength"],
+                    "Support": result["support"],
+                    "Resistance": result["resistance"],
+                    "Data": result["status"]
                 })
 
             progress.progress((i + 1) / len(MARKETS))
 
         if rows:
-            st.dataframe(pd.DataFrame(rows), use_container_width=True)
+            st.dataframe(
+                pd.DataFrame(rows),
+                use_container_width=True
+            )
         else:
             st.error("No market data was returned.")
 
 with tab3:
     st.subheader("Economic News Centre")
     st.info(
-        "News calendar integration is the next development stage. "
-        "No live news warnings are being generated yet."
+        "Live news integration is not connected yet. "
+        "This section does not currently provide live news alerts."
     )
-    st.write("The next update will add economic events and high-impact warnings.")
 
 st.divider()
 st.caption(
