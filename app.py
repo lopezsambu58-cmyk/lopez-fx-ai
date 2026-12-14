@@ -188,8 +188,7 @@ age_hours = max(
 )
 
 status = "FRESH" if age_hours <= 2 else "OLD DATA"
-
-    return {
+return {
         "signal": signal,
         "price": price,
         "rsi": rsi,
