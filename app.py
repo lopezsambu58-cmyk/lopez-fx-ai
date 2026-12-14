@@ -173,12 +173,21 @@ def analyze(symbol):
     else:
         explanation = "WAIT because the indicators do not show a clear entry."
 
-    age_hours = (
-        datetime.now(timezone.utc)
-        - data.index[-1].to_pydatetime().astimezone(timezone.utc)
-    ).total_seconds() / 3600
+    last_time = pd.Timestamp(data.index[-1])
 
-    status = "FRESH" if age_hours <= 2 else "OLD DATA"
+if last_time.tzinfo is None:
+    last_time = last_time.tz_localize("UTC")
+else:
+    last_time = last_time.tz_convert("UTC")
+
+now = pd.Timestamp.now(tz="UTC")
+
+age_hours = max(
+    0,
+    (now - last_time).total_seconds() / 3600
+)
+
+status = "FRESH" if age_hours <= 2 else "OLD DATA"
 
     return {
         "signal": signal,
