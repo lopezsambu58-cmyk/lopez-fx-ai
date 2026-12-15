@@ -3,7 +3,7 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import feedparser
-from datetime import datetime, timezone
+import re
 
 st.set_page_config(
     page_title="LOPEZ FX AI",
@@ -11,14 +11,18 @@ st.set_page_config(
     layout="wide"
 )
 
+# =====================================
+# SETTINGS
+# =====================================
+
 MARKETS = {
     "EURUSD": "EURUSD=X",
     "GBPUSD": "GBPUSD=X",
-    "USDJPY": "USDJPY=X",
-    "USDCHF": "USDCHF=X",
+    "USDJPY": "JPY=X",
+    "USDCHF": "CHF=X",
     "AUDUSD": "AUDUSD=X",
     "NZDUSD": "NZDUSD=X",
-    "USDCAD": "USDCAD=X",
+    "USDCAD": "CAD=X",
     "EURJPY": "EURJPY=X",
     "GBPJPY": "GBPJPY=X",
     "EURGBP": "EURGBP=X",
@@ -28,7 +32,18 @@ MARKETS = {
     "XAUUSD": "GC=F"
 }
 
-NEWS_URL = "https://www.myfxbook.com/rss/latest-forex-news"
+CURRENCIES = [
+    "USD", "EUR", "GBP", "JPY",
+    "AUD", "NZD", "CAD", "CHF"
+]
+
+NEWS_URL = (
+    "https://www.myfxbook.com/rss/latest-forex-news"
+)
+
+CALENDAR_URL = (
+    "https://www.myfxbook.com/rss/forex-economic-calendar-events"
+)
 
 st.title("📈 LOPEZ FX AI")
 st.caption("Your personal market analysis assistant")
@@ -39,9 +54,9 @@ st.warning(
 )
 
 
-# -----------------------------
+# =====================================
 # MARKET DATA
-# -----------------------------
+# =====================================
 
 @st.cache_data(ttl=300)
 def get_data(symbol):
@@ -66,9 +81,9 @@ def get_data(symbol):
         return pd.DataFrame()
 
 
-# -----------------------------
+# =====================================
 # MARKET ANALYSIS
-# -----------------------------
+# =====================================
 
 def analyze(symbol):
 
@@ -133,25 +148,19 @@ def analyze(symbol):
 
     if ema20 > ema50 and price > ema20:
         trend = "BULLISH"
-
     elif ema20 < ema50 and price < ema20:
         trend = "BEARISH"
-
     else:
         trend = "SIDEWAYS"
 
     if rsi >= 70:
         rsi_status = "OVERBOUGHT"
-
     elif rsi <= 30:
         rsi_status = "OVERSOLD"
-
     elif rsi > 50:
         rsi_status = "BULLISH MOMENTUM"
-
     elif rsi < 50:
         rsi_status = "BEARISH MOMENTUM"
-
     else:
         rsi_status = "NEUTRAL"
 
@@ -200,44 +209,24 @@ def analyze(symbol):
 
     if signal == "WAIT":
         strength = "NO CLEAR SIGNAL"
-
     elif score >= 3:
         strength = "STRONG"
-
     elif score == 2:
         strength = "MEDIUM"
-
     else:
         strength = "WEAK"
 
-    reasons = [
-        "Trend: " + trend,
-        "RSI: " + rsi_status,
-        (
-            "EMA20 is above EMA50"
-            if ema20 > ema50
-            else "EMA20 is below EMA50"
-            if ema20 < ema50
-            else "EMAs are close together"
-        )
-    ]
-
     if signal == "BUY":
         explanation = (
-            "BUY because bullish EMA direction "
-            "and RSI conditions agree."
+            "Bullish EMA direction and RSI conditions agree."
         )
-
     elif signal == "SELL":
         explanation = (
-            "SELL because bearish EMA direction "
-            "and RSI conditions agree."
+            "Bearish EMA direction and RSI conditions agree."
         )
-
     else:
         explanation = (
-            "WAIT because the indicators do not "
-            "show a clear entry."
+            "The indicators do not show a clear entry."
         )
 
     last_time = pd.Timestamp(data.index[-1])
@@ -249,20 +238,16 @@ def analyze(symbol):
 
     now = pd.Timestamp.now(tz="UTC")
 
-    raw_age_hours = (
+    age_hours = (
         now - last_time
     ).total_seconds() / 3600
 
-    if raw_age_hours < 0:
-        age_hours = abs(raw_age_hours)
+    if age_hours < 0:
         status = "INVALID FUTURE TIMESTAMP"
-
+        age_hours = abs(age_hours)
     else:
-        age_hours = raw_age_hours
         status = (
-            "FRESH"
-            if age_hours <= 2
-            else "OLD DATA"
+            "FRESH" if age_hours <= 2 else "OLD DATA"
         )
 
     return {
@@ -275,7 +260,6 @@ def analyze(symbol):
         "resistance": resistance,
         "strength": strength,
         "explanation": explanation,
-        "reasons": reasons,
         "entry": price,
         "stop_loss": sl,
         "tp1": tp1,
@@ -286,19 +270,19 @@ def analyze(symbol):
     }
 
 
-# -----------------------------
-# NEWS FEED
-# -----------------------------
+# =====================================
+# NEWS AND ECONOMIC CALENDAR
+# =====================================
 
 @st.cache_data(ttl=300)
-def get_forex_news():
+def get_feed(url):
 
     try:
-        feed = feedparser.parse(NEWS_URL)
+        feed = feedparser.parse(url)
 
         articles = []
 
-        for item in feed.entries[:20]:
+        for item in feed.entries[:50]:
 
             articles.append({
                 "title": item.get("title", "Untitled"),
@@ -313,9 +297,132 @@ def get_forex_news():
         return []
 
 
-# -----------------------------
-# APP TABS
-# -----------------------------
+def classify_impact(text):
+
+    text = text.lower()
+
+    high_words = [
+        "interest rate",
+        "rate decision",
+        "central bank",
+        "nonfarm payroll",
+        "non-farm payroll",
+        "nfp",
+        "cpi",
+        "core inflation",
+        "inflation rate",
+        "fomc",
+        "federal reserve",
+        "ecb",
+        "boe",
+        "boj",
+        "rba",
+        "gdp",
+        "unemployment rate"
+    ]
+
+    medium_words = [
+        "retail sales",
+        "manufacturing",
+        "pmi",
+        "trade balance",
+        "employment change",
+        "wages",
+        "consumer confidence"
+    ]
+
+    if any(word in text for word in high_words):
+        return "POTENTIALLY HIGH"
+
+    if any(word in text for word in medium_words):
+        return "POTENTIALLY MEDIUM"
+
+    return "NOT CLASSIFIED"
+
+
+def find_currencies(text):
+
+    text = text.upper()
+
+    found = []
+
+    for currency in CURRENCIES:
+
+        if re.search(
+            r"\b" + currency + r"\b",
+            text
+        ):
+            found.append(currency)
+
+    return found
+
+
+def analyze_news_text(text):
+
+    text_lower = text.lower()
+
+    effects = {
+        "USD": [
+            "federal reserve", "fed", "fomc",
+            "us inflation", "us cpi", "nonfarm",
+            "non-farm payroll", "us jobs",
+            "treasury", "dollar"
+        ],
+        "EUR": [
+            "ecb", "european central bank",
+            "eurozone", "euro area", "euro"
+        ],
+        "GBP": [
+            "bank of england", "boe",
+            "british pound", "uk inflation",
+            "britain", "united kingdom"
+        ],
+        "JPY": [
+            "bank of japan", "boj",
+            "japanese yen", "japan"
+        ],
+        "AUD": [
+            "reserve bank of australia", "rba",
+            "australian dollar", "australia"
+        ],
+        "NZD": [
+            "reserve bank of new zealand",
+            "rbnz", "new zealand dollar"
+        ],
+        "CAD": [
+            "bank of canada", "boc",
+            "canadian dollar", "canada"
+        ],
+        "CHF": [
+            "swiss national bank", "snb",
+            "swiss franc", "switzerland"
+        ]
+    }
+
+    matches = []
+
+    for currency, keywords in effects.items():
+
+        if any(word in text_lower for word in keywords):
+            matches.append(currency)
+
+    if not matches:
+        return (
+            "No major currency could be identified "
+            "from the headline. Read the full article."
+        )
+
+    return (
+        "Potentially relevant currencies: "
+        + ", ".join(matches)
+        + ". This is a keyword match, not a prediction "
+        "of whether those currencies will rise or fall."
+    )
+
+
+# =====================================
+# TABS
+# =====================================
 
 tab1, tab2, tab3 = st.tabs(
     [
@@ -326,9 +433,9 @@ tab1, tab2, tab3 = st.tabs(
 )
 
 
-# -----------------------------
+# =====================================
 # AI CHAT
-# -----------------------------
+# =====================================
 
 with tab1:
 
@@ -370,17 +477,16 @@ with tab1:
         )
 
         answer = (
-            "I can help explain forex concepts, "
-            "indicators and risk management. "
-            "Use the Trading Terminal to scan markets."
+            "I can explain forex concepts, indicators "
+            "and risk management. Use the Trading Terminal "
+            "to scan markets."
         )
 
         if "risk" in question.lower():
 
             answer = (
                 "Always protect your capital. Use a stop loss "
-                "and test strategies on a demo account "
-                "before risking real money."
+                "and test strategies on a demo account."
             )
 
         elif "rsi" in question.lower():
@@ -408,9 +514,9 @@ with tab1:
         st.rerun()
 
 
-# -----------------------------
+# =====================================
 # TRADING TERMINAL
-# -----------------------------
+# =====================================
 
 with tab2:
 
@@ -479,29 +585,17 @@ with tab2:
             f'Resistance: {result["resistance"]:.5f}'
         )
 
-        st.write("### Why this signal?")
-
         st.info(result["explanation"])
 
-        for reason in result["reasons"]:
-            st.write("• " + reason)
-
         if result["status"] == "FRESH":
-
             st.success("Data status: FRESH")
-
         elif result["status"] == "OLD DATA":
-
             st.error(
                 f'Data status: OLD DATA '
                 f'({result["age"]:.1f} hours old)'
             )
-
         else:
-
-            st.error(
-                "Data status: INVALID FUTURE TIMESTAMP"
-            )
+            st.error("Invalid future timestamp")
 
         if result["signal"] != "WAIT":
 
@@ -528,7 +622,6 @@ with tab2:
                 "than forcing a trade."
             )
 
-        # Display only price and EMA lines.
         chart_data = result["chart"][
             ["Close", "EMA20", "EMA50"]
         ].copy()
@@ -564,10 +657,7 @@ with tab2:
                         "Trend": result["trend"],
                         "Price": result["price"],
                         "RSI": round(result["rsi"], 2),
-                        "RSI Status": result["rsi_status"],
                         "Strength": result["strength"],
-                        "Support": result["support"],
-                        "Resistance": result["resistance"],
                         "Data": result["status"]
                     })
 
@@ -587,83 +677,298 @@ with tab2:
 
         else:
 
-            st.error(
-                "No market data was returned."
-            )
+            st.error("No market data was returned.")
 
 
-# -----------------------------
-# LIVE NEWS CENTRE
-# -----------------------------
+# =====================================
+# NEWS CENTRE
+# =====================================
 
 with tab3:
 
-    st.subheader("📰 Live Forex News Centre")
+    st.subheader("📰 LOPEZ FX AI NEWS CENTRE")
 
     st.caption(
-        "Forex headlines supplied through the Myfxbook RSS feed."
+        "Forex headlines and economic calendar events."
     )
 
     if st.button(
-        "🔄 REFRESH NEWS",
+        "🔄 REFRESH NEWS AND CALENDAR",
         use_container_width=True
     ):
 
-        get_forex_news.clear()
+        get_feed.clear()
 
-    with st.spinner("Loading latest Forex news..."):
+    selected_currencies = st.multiselect(
+        "Filter by currencies",
+        CURRENCIES,
+        default=CURRENCIES
+    )
 
-        articles = get_forex_news()
+    news_section, calendar_section, analysis_section = st.tabs(
+        [
+            "📰 Forex Headlines",
+            "📅 Economic Calendar",
+            "🔎 News Analysis"
+        ]
+    )
 
-    if articles:
+    # ---------------------------------
+    # FOREX HEADLINES
+    # ---------------------------------
 
-        st.success(
-            f"{len(articles)} news articles available"
-        )
+    with news_section:
 
-        for article in articles:
+        st.subheader("Latest Forex Headlines")
 
-            st.markdown(
-                "### " + article["title"]
+        with st.spinner("Loading Forex headlines..."):
+
+            news_articles = get_feed(NEWS_URL)
+
+        filtered_news = []
+
+        for article in news_articles:
+
+            text = (
+                article["title"] + " " + article["summary"]
             )
 
-            if article["published"]:
+            mentioned = find_currencies(text)
 
-                st.caption(
-                    article["published"]
+            if not selected_currencies:
+                continue
+
+            if (
+                not mentioned
+                or any(
+                    currency in selected_currencies
+                    for currency in mentioned
+                )
+            ):
+                filtered_news.append(article)
+
+        if filtered_news:
+
+            st.success(
+                f"{len(filtered_news)} matching news articles"
+            )
+
+            for article in filtered_news:
+
+                text = (
+                    article["title"] + " " + article["summary"]
                 )
 
-            if article["summary"]:
-
-                st.write(
-                    article["summary"],
-                    unsafe_allow_html=False
-                )
-
-            if article["link"]:
+                mentioned = find_currencies(text)
 
                 st.markdown(
-                    f'[Read full article]({article["link"]})'
+                    "### " + article["title"]
                 )
 
-            st.divider()
+                if article["published"]:
+                    st.caption(article["published"])
 
-    else:
+                if mentioned:
+                    st.write(
+                        "Currencies mentioned: "
+                        + ", ".join(mentioned)
+                    )
 
-        st.warning(
-            "The news feed is temporarily unavailable. "
-            "Check your internet connection or try refreshing later."
+                st.write(
+                    "Impact screening: "
+                    + classify_impact(text)
+                )
+
+                st.write(
+                    analyze_news_text(text)
+                )
+
+                if article["summary"]:
+                    st.write(article["summary"])
+
+                if article["link"]:
+                    st.markdown(
+                        f'[Read full article]({article["link"]})'
+                    )
+
+                st.divider()
+
+        else:
+
+            st.info(
+                "No matching headlines found, or the news feed "
+                "is temporarily unavailable."
+            )
+
+    # ---------------------------------
+    # ECONOMIC CALENDAR
+    # ---------------------------------
+
+    with calendar_section:
+
+        st.subheader("Economic Calendar Events")
+
+        st.caption(
+            "Events come from the Myfxbook calendar RSS feed. "
+            "This feed may not contain every event or every data figure."
         )
 
+        with st.spinner("Loading calendar events..."):
 
-# -----------------------------
+            calendar_events = get_feed(CALENDAR_URL)
+
+        filtered_events = []
+
+        for event in calendar_events:
+
+            text = (
+                event["title"] + " " + event["summary"]
+            )
+
+            mentioned = find_currencies(text)
+
+            if not selected_currencies:
+                continue
+
+            if (
+                not mentioned
+                or any(
+                    currency in selected_currencies
+                    for currency in mentioned
+                )
+            ):
+                filtered_events.append(event)
+
+        if filtered_events:
+
+            st.success(
+                f"{len(filtered_events)} matching calendar events"
+            )
+
+            for event in filtered_events:
+
+                text = (
+                    event["title"] + " " + event["summary"]
+                )
+
+                mentioned = find_currencies(text)
+                impact = classify_impact(text)
+
+                st.markdown(
+                    "### " + event["title"]
+                )
+
+                if event["published"]:
+                    st.caption(event["published"])
+
+                if mentioned:
+                    st.write(
+                        "Currency: " + ", ".join(mentioned)
+                    )
+
+                st.write(
+                    "Screening category: " + impact
+                )
+
+                if event["summary"]:
+                    st.write(event["summary"])
+
+                st.caption(
+                    "Actual: Not supplied by this feed | "
+                    "Forecast: Not supplied by this feed | "
+                    "Previous: Not supplied by this feed"
+                )
+
+                if event["link"]:
+                    st.markdown(
+                        f'[Event details]({event["link"]})'
+                    )
+
+                st.divider()
+
+        else:
+
+            st.info(
+                "No matching events found, or the calendar "
+                "feed is temporarily unavailable."
+            )
+
+    # ---------------------------------
+    # NEWS ANALYSIS
+    # ---------------------------------
+
+    with analysis_section:
+
+        st.subheader("News-to-Market Analysis")
+
+        st.write(
+            "Paste a news headline or economic announcement "
+            "to identify potentially affected currencies."
+        )
+
+        user_news = st.text_area(
+            "Paste news here",
+            placeholder=(
+                "Example: US inflation rises more than expected..."
+            )
+        )
+
+        if st.button("🔎 ANALYZE NEWS"):
+
+            if user_news.strip():
+
+                matches = find_currencies(user_news)
+
+                st.write("### Currency screening")
+
+                if matches:
+
+                    st.write(
+                        "Potentially affected currencies: "
+                        + ", ".join(matches)
+                    )
+
+                else:
+
+                    st.info(
+                        "No major currency code was identified. "
+                        "Check the headline and its context."
+                    )
+
+                st.write("### Impact screening")
+
+                st.write(
+                    classify_impact(user_news)
+                )
+
+                st.write("### Possible market relevance")
+
+                st.write(
+                    analyze_news_text(user_news)
+                )
+
+                st.warning(
+                    "This is keyword-based screening, not an "
+                    "AI prediction. Actual market direction depends "
+                    "on the data, expectations, positioning and "
+                    "broader market conditions."
+                )
+
+            else:
+
+                st.warning(
+                    "Please paste a headline or announcement first."
+                )
+
+
+# =====================================
 # FOOTER
-# -----------------------------
+# =====================================
 
 st.divider()
 
 st.caption(
     "LOPEZ FX AI | Educational analysis only. "
-    "Signals are not guarantees. Verify prices "
-    "and use a demo account."
+    "Market signals and news screening are not guarantees. "
+    "Verify data independently and test on a demo account."
 )
