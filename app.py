@@ -1,14 +1,12 @@
 import streamlit as st
 import yfinance as yf
 import pandas as pd
-
-# LOPEZ FX AI — educational market-analysis demo.
-# Signals are indicator summaries, not guaranteed predictions.
+from datetime import datetime, timezone
 
 st.set_page_config(
     page_title="LOPEZ FX AI",
     page_icon="📈",
-    layout="wide",
+    layout="wide"
 )
 
 MARKETS = {
@@ -25,65 +23,51 @@ MARKETS = {
     "AUDJPY": "AUDJPY=X",
     "GBPCAD": "GBPCAD=X",
     "EURCAD": "EURCAD=X",
-    "XAUUSD (Gold futures)": "GC=F",
+    "XAUUSD": "GC=F"
 }
+
+st.title("📈 LOPEZ FX AI")
+st.caption("Your personal market analysis assistant")
+st.warning(
+    "Educational analysis only. Data may be delayed. "
+    "XAUUSD uses gold futures (GC=F), not spot gold."
+)
 
 
 @st.cache_data(ttl=300)
 def get_data(symbol):
-    """Download recent market candles."""
-
     try:
         data = yf.download(
             symbol,
             period="5d",
             interval="15m",
             progress=False,
-            auto_adjust=True,
-            threads=False,
+            auto_adjust=True
         )
 
-        if data is None or data.empty:
+        if data.empty:
             return pd.DataFrame()
 
-        # Handle different yfinance MultiIndex column formats.
         if isinstance(data.columns, pd.MultiIndex):
-            if "Close" in data.columns.get_level_values(0):
-                data.columns = data.columns.get_level_values(0)
-            elif "Close" in data.columns.get_level_values(1):
-                data.columns = data.columns.get_level_values(1)
-            else:
-                return pd.DataFrame()
+            data.columns = data.columns.get_level_values(0)
 
-        required = {"Close", "High", "Low"}
-
-        if not required.issubset(set(data.columns)):
-            return pd.DataFrame()
-
-        return data.dropna(
-            subset=["Close", "High", "Low"]
-        ).copy()
+        return data.dropna()
 
     except Exception:
         return pd.DataFrame()
 
 
 def analyze(symbol):
-
     data = get_data(symbol)
 
     if data.empty or len(data) < 50:
         return None
 
-    data["EMA20"] = data["Close"].ewm(
-        span=20, adjust=False
-    ).mean()
+    data = data.copy()
 
-    data["EMA50"] = data["Close"].ewm(
-        span=50, adjust=False
-    ).mean()
+    data["EMA20"] = data["Close"].ewm(span=20).mean()
+    data["EMA50"] = data["Close"].ewm(span=50).mean()
 
-    # RSI calculation
     change = data["Close"].diff()
     gain = change.clip(lower=0)
     loss = -change.clip(upper=0)
@@ -92,38 +76,25 @@ def analyze(symbol):
     avg_loss = loss.rolling(14).mean()
 
     rs = avg_gain / avg_loss.replace(0, float("nan"))
-
     data["RSI"] = 100 - (100 / (1 + rs))
-
-    # Handle markets with no losses or no gains.
-    data.loc[
-        (avg_loss == 0) & (avg_gain > 0), "RSI"
-    ] = 100
-
-    data.loc[
-        (avg_gain == 0) & (avg_loss > 0), "RSI"
-    ] = 0
-
-    data.loc[
-        (avg_gain == 0) & (avg_loss == 0), "RSI"
-    ] = 50
 
     data["RSI"] = data["RSI"].fillna(50)
 
-    # ATR calculation
-    high_low = data["High"] - data["Low"]
+    data.loc[avg_loss == 0, "RSI"] = 100
+    data.loc[avg_gain == 0, "RSI"] = 0
+    data.loc[(avg_gain == 0) & (avg_loss == 0), "RSI"] = 50
 
+    high_low = data["High"] - data["Low"]
     high_close = (
         data["High"] - data["Close"].shift()
     ).abs()
-
     low_close = (
         data["Low"] - data["Close"].shift()
     ).abs()
 
     true_range = pd.concat(
         [high_low, high_close, low_close],
-        axis=1,
+        axis=1
     ).max(axis=1)
 
     data["ATR"] = true_range.rolling(14).mean()
@@ -134,14 +105,11 @@ def analyze(symbol):
     ema20 = float(last["EMA20"])
     ema50 = float(last["EMA50"])
     rsi = float(last["RSI"])
-    atr_value = last["ATR"]
+    atr = float(last["ATR"])
 
-    if pd.isna(atr_value) or float(atr_value) <= 0:
-        atr = price * 0.001
-    else:
-        atr = float(atr_value)
+    if pd.isna(atr) or atr <= 0:
+        return None
 
-    # Market direction
     if ema20 > ema50 and price > ema20:
         trend = "BULLISH"
     elif ema20 < ema50 and price < ema20:
@@ -149,7 +117,6 @@ def analyze(symbol):
     else:
         trend = "SIDEWAYS"
 
-    # RSI interpretation
     if rsi >= 70:
         rsi_status = "OVERBOUGHT"
     elif rsi <= 30:
@@ -161,20 +128,18 @@ def analyze(symbol):
     else:
         rsi_status = "NEUTRAL"
 
-    # Support and resistance
     recent = data.tail(20)
 
     support = float(recent["Low"].min())
     resistance = float(recent["High"].max())
 
-    # Trading signal
-    if ema20 > ema50 and 50 < rsi < 70:
+    if ema20 > ema50 and rsi > 50 and rsi < 70:
         signal = "BUY"
         sl = price - 1.5 * atr
         tp1 = price + 1.5 * atr
         tp2 = price + 2 * atr
 
-    elif ema20 < ema50 and 30 < rsi < 50:
+    elif ema20 < ema50 and rsi < 50 and rsi > 30:
         signal = "SELL"
         sl = price + 1.5 * atr
         tp1 = price - 1.5 * atr
@@ -182,9 +147,10 @@ def analyze(symbol):
 
     else:
         signal = "WAIT"
-        sl = tp1 = tp2 = None
+        sl = None
+        tp1 = None
+        tp2 = None
 
-    # Signal strength
     score = 0
 
     if ema20 > ema50 and signal == "BUY":
@@ -199,7 +165,7 @@ def analyze(symbol):
     if signal == "SELL" and price < ema20:
         score += 1
 
-    if signal == "BUY" and 55 < rsi < 70:
+    if signal == "BUY" and 55 <= rsi < 70:
         score += 1
 
     if signal == "SELL" and 30 < rsi <= 45:
@@ -214,35 +180,34 @@ def analyze(symbol):
     else:
         strength = "WEAK"
 
-    # Explanation
     reasons = [
         "Trend: " + trend,
         "RSI: " + rsi_status,
         (
             "EMA20 is above EMA50"
-            if ema20 > ema50
-            else "EMA20 is below EMA50"
-            if ema20 < ema50
-            else "EMAs are close together"
-        ),
+            if ema20 > ema50 else
+            "EMA20 is below EMA50"
+            if ema20 < ema50 else
+            "EMAs are close together"
+        )
     ]
 
     if signal == "BUY":
         explanation = (
-            "BUY setup: bullish EMA direction "
+            "BUY because bullish EMA direction "
             "and RSI conditions agree."
         )
     elif signal == "SELL":
         explanation = (
-            "SELL setup: bearish EMA direction "
+            "SELL because bearish EMA direction "
             "and RSI conditions agree."
         )
     else:
         explanation = (
-            "WAIT: indicators do not show a clear setup."
+            "WAIT because the indicators do not "
+            "show a clear entry."
         )
 
-    # Timestamp and data freshness check
     last_time = pd.Timestamp(data.index[-1])
 
     if last_time.tzinfo is None:
@@ -251,7 +216,6 @@ def analyze(symbol):
         last_time = last_time.tz_convert("UTC")
 
     now = pd.Timestamp.now(tz="UTC")
-
     raw_age_hours = (
         now - last_time
     ).total_seconds() / 3600
@@ -262,15 +226,10 @@ def analyze(symbol):
     else:
         age_hours = raw_age_hours
         status = (
-            "FRESH" if age_hours <= 2 else "OLD DATA"
+            "FRESH"
+            if age_hours <= 2
+            else "OLD DATA"
         )
-
-    # Chart
-    chart_data = data[
-        ["Close", "EMA20", "EMA50"]
-    ].tail(100).copy()
-
-    chart_data.index = pd.to_datetime(chart_data.index)
 
     return {
         "signal": signal,
@@ -283,45 +242,26 @@ def analyze(symbol):
         "strength": strength,
         "explanation": explanation,
         "reasons": reasons,
-        "entry": price if signal != "WAIT" else None,
+        "entry": price,
         "stop_loss": sl,
         "tp1": tp1,
         "tp2": tp2,
         "age": age_hours,
         "status": status,
-        "chart": chart_data,
+        "chart": data
     }
 
 
-# MAIN APP
-st.title("📈 LOPEZ FX AI")
-
-st.caption(
-    "Your educational market-analysis assistant"
-)
-
-st.warning(
-    "Educational analysis only. Market data may be delayed. "
-    "Signals are not guarantees. Verify prices and use a demo account."
-)
-
 tab1, tab2, tab3 = st.tabs(
-    [
-        "💬 AI CHAT",
-        "📊 TRADING TERMINAL",
-        "📰 NEWS CENTRE",
-    ]
+    ["💬 AI CHAT", "📊 TRADING TERMINAL", "📰 NEWS CENTRE"]
 )
 
 
-# AI CHAT
 with tab1:
-
     st.subheader("Chat with LOPEZ FX AI")
-
     st.write(
-        "Ask about forex concepts, indicators, "
-        "risk management, or market analysis."
+        "Ask about forex, indicators, risk management "
+        "or market analysis."
     )
 
     if "messages" not in st.session_state:
@@ -330,8 +270,8 @@ with tab1:
                 "role": "assistant",
                 "content": (
                     "Hello! Welcome to LOPEZ FX AI. "
-                    "Ask me about markets."
-                ),
+                    "Ask me about the markets."
+                )
             }
         ]
 
@@ -344,46 +284,34 @@ with tab1:
     )
 
     if question:
-
         st.session_state.messages.append(
             {"role": "user", "content": question}
         )
 
-        q = question.lower()
+        answer = (
+            "I can help explain forex concepts, "
+            "indicators and risk management. "
+            "Use the Trading Terminal to scan markets."
+        )
 
-        if "risk" in q or "stop loss" in q:
+        if "risk" in question.lower():
             answer = (
-                "Risk management means deciding in advance "
-                "how much you can afford to lose. Practise "
-                "on a demo account. No indicator guarantees "
-                "a result."
+                "Always protect your capital. Use a stop loss "
+                "and test strategies on a demo account "
+                "before risking real money."
             )
 
-        elif "rsi" in q:
+        elif "rsi" in question.lower():
             answer = (
-                "RSI measures recent momentum. Values above "
-                "70 are often described as overbought and "
-                "values below 30 as oversold. They are not "
-                "automatic buy or sell signals."
+                "RSI above 70 is often called overbought. "
+                "RSI below 30 is often called oversold. "
+                "RSI should not be used alone."
             )
 
-        elif "ema" in q:
+        elif "ema" in question.lower():
             answer = (
-                "An EMA gives more weight to recent prices. "
-                "EMA20 and EMA50 can help study market direction."
-            )
-
-        elif "trend" in q or "market" in q:
-            answer = (
-                "Use the Trading Terminal to inspect market "
-                "direction, RSI, support and resistance."
-            )
-
-        else:
-            answer = (
-                "I can explain forex concepts, EMA and RSI, "
-                "chart readings, and risk management. "
-                "The Trading Terminal scans the listed markets."
+                "EMA20 and EMA50 help study market direction. "
+                "EMA20 above EMA50 can indicate bullish momentum."
             )
 
         st.session_state.messages.append(
@@ -393,21 +321,18 @@ with tab1:
         st.rerun()
 
 
-# TRADING TERMINAL
 with tab2:
-
     st.subheader("Market Scanner")
 
     selected = st.selectbox(
         "Choose a market",
-        list(MARKETS.keys()),
+        list(MARKETS.keys())
     )
 
     if st.button(
-        "🔎 ANALYZE MARKET",
-        use_container_width=True,
+        "🔍 ANALYZE MARKET",
+        use_container_width=True
     ):
-
         with st.spinner("Analyzing market data..."):
             result = analyze(MARKETS[selected])
 
@@ -420,25 +345,17 @@ with tab2:
             st.session_state["last_market"] = selected
 
     if "last_result" in st.session_state:
-
         result = st.session_state["last_result"]
         market = st.session_state["last_market"]
 
         st.subheader(market)
 
-        col1, col2, col3 = st.columns(3)
-
-        col1.metric("SIGNAL", result["signal"])
-
-        col2.metric(
+        st.metric("SIGNAL", result["signal"])
+        st.metric(
             "LATEST PRICE",
-            f'{result["price"]:.5f}',
+            f'{result["price"]:.5f}'
         )
-
-        col3.metric(
-            "RSI",
-            f'{result["rsi"]:.2f}',
-        )
+        st.metric("RSI", f'{result["rsi"]:.2f}')
 
         st.write("### Market direction")
         st.write(result["trend"])
@@ -450,111 +367,84 @@ with tab2:
         st.write(result["strength"])
 
         st.write("### Support and resistance")
-
         st.write(
             f'Support: {result["support"]:.5f}'
         )
-
         st.write(
             f'Resistance: {result["resistance"]:.5f}'
         )
 
         st.write("### Why this signal?")
-
         st.info(result["explanation"])
 
         for reason in result["reasons"]:
             st.write("• " + reason)
 
-        # Three-way freshness display
         if result["status"] == "FRESH":
-
-            st.success(
-                f'Data status: FRESH '
-                f'({result["age"]:.2f} hours old)'
-            )
-
+            st.success("Data status: FRESH")
         elif result["status"] == "OLD DATA":
-
-            st.warning(
-                f'Data status: OLD DATA '
-                f'({result["age"]:.2f} hours old)'
-            )
-
-        else:
-
             st.error(
-                "Invalid future timestamp. "
-                "Do not trust this market data."
+                f'Data status: OLD DATA '
+                f'({result["age"]:.1f} hours old)'
             )
+        else:
+            st.error("Data status: INVALID FUTURE TIMESTAMP")
 
         if result["signal"] != "WAIT":
-
             st.write(
-                f'**Indicative entry:** {result["entry"]:.5f}'
+                f'**Entry:** {result["entry"]:.5f}'
             )
-
             st.write(
-                f'**Illustrative stop loss:** '
-                f'{result["stop_loss"]:.5f}'
+                f'**Stop Loss:** {result["stop_loss"]:.5f}'
             )
-
             st.write(
-                f'**Illustrative target 1:** '
-                f'{result["tp1"]:.5f}'
+                f'**Take Profit 1:** {result["tp1"]:.5f}'
             )
-
             st.write(
-                f'**Illustrative target 2:** '
-                f'{result["tp2"]:.5f}'
+                f'**Take Profit 2:** {result["tp2"]:.5f}'
             )
-
         else:
-
             st.info(
                 "No clear entry. Waiting is safer "
                 "than forcing a trade."
             )
 
-        st.line_chart(result["chart"
-chart_data = result["chart"].copy()
-st.line_chart(chart_data[["Close", "EMA20", "EMA50"]])
-    st.divider()
+        # Show only the three chart lines.
+        chart_data = result["chart"][
+            ["Close", "EMA20", "EMA50"]
+        ].copy()
 
+        st.line_chart(chart_data)
+
+    st.divider()
     st.subheader("Scan all 14 markets")
 
     if st.button(
         "🔎 SCAN ALL MARKETS",
-        use_container_width=True,
+        use_container_width=True
     ):
-
         rows = []
-
         progress = st.progress(0)
 
         market_items = list(MARKETS.items())
 
         for i, (name, symbol) in enumerate(market_items):
-
             try:
                 result = analyze(symbol)
 
                 if result:
-
-                    rows.append(
-                        {
-                            "Market": name,
-                            "Signal": result["signal"],
-                            "Trend": result["trend"],
-                            "Price": result["price"],
-                            "RSI": round(result["rsi"], 2),
-                            "RSI Status": result["rsi_status"],
-                            "Strength": result["strength"],
-                            "Support": result["support"],
-                            "Resistance": result["resistance"],
-                            "Data": result["status"],
-                        }
-                    )
+                    rows.append({
+                        "Market": name,
+                        "Signal": result["signal"],
+                        "Trend": result["trend"],
+                        "Price": result["price"],
+                        "RSI": round(result["rsi"], 2),
+                        "RSI Status": result["rsi_status"],
+                        "Strength": result["strength"],
+                        "Support": result["support"],
+                        "Resistance": result["resistance"],
+                        "Data": result["status"]
+                    })
 
             except Exception:
                 pass
@@ -564,22 +454,15 @@ st.line_chart(chart_data[["Close", "EMA20", "EMA50"]])
             )
 
         if rows:
-
             st.dataframe(
                 pd.DataFrame(rows),
-                use_container_width=True,
+                use_container_width=True
             )
-
         else:
-
-            st.error(
-                "No market data was returned."
-            )
+            st.error("No market data was returned.")
 
 
-# NEWS CENTRE
 with tab3:
-
     st.subheader("Economic News Centre")
 
     st.info(
@@ -588,11 +471,10 @@ with tab3:
     )
 
 
-# FOOTER
 st.divider()
 
 st.caption(
     "LOPEZ FX AI | Educational analysis only. "
-    "Signals are not guarantees. "
-    "Verify prices and practise with a demo account."
+    "Signals are not guarantees. Verify prices "
+    "and use a demo account."
 )
