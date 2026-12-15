@@ -516,8 +516,9 @@ with tab2:
                 "than forcing a trade."
             )
 
-        st.line_chart(result["chart"])
-
+        st.line_chart(result["chart"
+chart_data = result["chart"].copy()
+st.line_chart(chart_data[["Close", "EMA20", "EMA50"]])
     st.divider()
 
     st.subheader("Scan all 14 markets")
