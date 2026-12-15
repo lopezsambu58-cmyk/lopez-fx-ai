@@ -4,6 +4,9 @@ import yfinance as yf
 import pandas as pd
 import feedparser
 import re
+import numpy as np
+
+from datetime import datetime, timezone
 
 st.set_page_config(
     page_title="LOPEZ FX AI",
@@ -37,34 +40,47 @@ CURRENCIES = [
     "AUD", "NZD", "CAD", "CHF"
 ]
 
-NEWS_URL = (
-    "https://www.myfxbook.com/rss/latest-forex-news"
-)
+NEWS_URL = "https://www.myfxbook.com/rss/latest-forex-news"
+CALENDAR_URL = "https://www.myfxbook.com/rss/forex-economic-calendar-events"
 
-CALENDAR_URL = (
-    "https://www.myfxbook.com/rss/forex-economic-calendar-events"
-)
+STRATEGIES = [
+    "EMA Pullback Trend Following",
+    "Asian Session Breakout and Retest",
+    "SMC Liquidity Sweep + MSS + FVG",
+    "Bollinger Band + RSI Mean Reversion",
+    "Horizontal Support/Resistance Range Trading",
+    "PDH/PDL Engulfing Price Action",
+    "5M 9/21/200 EMA Cross Scalping",
+    "Daily Fibonacci Structure Swing Trading",
+    "High-Impact News Straddle Breakout",
+    "Moving Average Golden/Death Cross",
+    "MACD Divergence Reversal",
+    "Ichimoku Cloud Breakout",
+    "Pivot Point Bounce/Breakout",
+    "Opening Range Breakout (ORB)"
+]
 
 st.title("📈 LOPEZ FX AI")
-st.caption("Your personal market analysis assistant")
+st.caption("Multi-strategy market analysis and risk management")
 
 st.warning(
     "Educational analysis only. Market data may be delayed. "
-    "XAUUSD uses gold futures (GC=F), not spot gold."
+    "XAUUSD uses gold futures (GC=F) as a proxy, not spot gold. "
+    "Signals are not guaranteed predictions."
 )
-
 
 # =====================================
 # MARKET DATA
 # =====================================
 
 @st.cache_data(ttl=300)
-def get_data(symbol):
+def get_data(symbol, interval="15m", period="5d"):
+
     try:
         data = yf.download(
             symbol,
-            period="5d",
-            interval="15m",
+            period=period,
+            interval=interval,
             progress=False,
             auto_adjust=True
         )
@@ -75,27 +91,51 @@ def get_data(symbol):
         if isinstance(data.columns, pd.MultiIndex):
             data.columns = data.columns.get_level_values(0)
 
+        required = ["Open", "High", "Low", "Close"]
+
+        if not all(col in data.columns for col in required):
+            return pd.DataFrame()
+
+        data = data[required].copy()
+
+        for col in required:
+            data[col] = pd.to_numeric(
+                data[col],
+                errors="coerce"
+            )
+
         return data.dropna()
 
     except Exception:
         return pd.DataFrame()
 
 
-# =====================================
-# MARKET ANALYSIS
-# =====================================
+def add_indicators(data):
 
-def analyze(symbol):
-
-    data = get_data(symbol)
-
-    if data.empty or len(data) < 50:
-        return None
+    if data.empty:
+        return data
 
     data = data.copy()
 
-    data["EMA20"] = data["Close"].ewm(span=20).mean()
-    data["EMA50"] = data["Close"].ewm(span=50).mean()
+    data["EMA9"] = data["Close"].ewm(
+        span=9, adjust=False
+    ).mean()
+
+    data["EMA20"] = data["Close"].ewm(
+        span=20, adjust=False
+    ).mean()
+
+    data["EMA21"] = data["Close"].ewm(
+        span=21, adjust=False
+    ).mean()
+
+    data["EMA50"] = data["Close"].ewm(
+        span=50, adjust=False
+    ).mean()
+
+    data["EMA200"] = data["Close"].ewm(
+        span=200, adjust=False
+    ).mean()
 
     change = data["Close"].diff()
 
@@ -105,18 +145,10 @@ def analyze(symbol):
     avg_gain = gain.rolling(14).mean()
     avg_loss = loss.rolling(14).mean()
 
-    rs = avg_gain / avg_loss.replace(0, float("nan"))
+    rs = avg_gain / avg_loss.replace(0, np.nan)
 
     data["RSI"] = 100 - (100 / (1 + rs))
     data["RSI"] = data["RSI"].fillna(50)
-
-    data.loc[avg_loss == 0, "RSI"] = 100
-    data.loc[avg_gain == 0, "RSI"] = 0
-
-    data.loc[
-        (avg_gain == 0) & (avg_loss == 0),
-        "RSI"
-    ] = 50
 
     high_low = data["High"] - data["Low"]
 
@@ -135,143 +167,773 @@ def analyze(symbol):
 
     data["ATR"] = true_range.rolling(14).mean()
 
-    last = data.iloc[-1]
+    middle = data["Close"].rolling(20).mean()
+    deviation = data["Close"].rolling(20).std()
 
-    price = float(last["Close"])
-    ema20 = float(last["EMA20"])
-    ema50 = float(last["EMA50"])
-    rsi = float(last["RSI"])
-    atr = float(last["ATR"])
+    data["BB_MID"] = middle
+    data["BB_UPPER"] = middle + 2 * deviation
+    data["BB_LOWER"] = middle - 2 * deviation
 
-    if pd.isna(atr) or atr <= 0:
-        return None
+    fast = data["Close"].ewm(
+        span=12, adjust=False
+    ).mean()
 
-    if ema20 > ema50 and price > ema20:
-        trend = "BULLISH"
-    elif ema20 < ema50 and price < ema20:
-        trend = "BEARISH"
-    else:
-        trend = "SIDEWAYS"
+    slow = data["Close"].ewm(
+        span=26, adjust=False
+    ).mean()
 
-    if rsi >= 70:
-        rsi_status = "OVERBOUGHT"
-    elif rsi <= 30:
-        rsi_status = "OVERSOLD"
-    elif rsi > 50:
-        rsi_status = "BULLISH MOMENTUM"
-    elif rsi < 50:
-        rsi_status = "BEARISH MOMENTUM"
-    else:
-        rsi_status = "NEUTRAL"
+    data["MACD"] = fast - slow
+    data["MACD_SIGNAL"] = data["MACD"].ewm(
+        span=9, adjust=False
+    ).mean()
 
-    recent = data.tail(20)
+    data["MACD_HIST"] = (
+        data["MACD"] - data["MACD_SIGNAL"]
+    )
 
-    support = float(recent["Low"].min())
-    resistance = float(recent["High"].max())
-
-    if ema20 > ema50 and 50 < rsi < 70:
-        signal = "BUY"
-        sl = price - 1.5 * atr
-        tp1 = price + 1.5 * atr
-        tp2 = price + 2 * atr
-
-    elif ema20 < ema50 and 30 < rsi < 50:
-        signal = "SELL"
-        sl = price + 1.5 * atr
-        tp1 = price - 1.5 * atr
-        tp2 = price - 2 * atr
-
-    else:
-        signal = "WAIT"
-        sl = None
-        tp1 = None
-        tp2 = None
-
-    score = 0
-
-    if ema20 > ema50 and signal == "BUY":
-        score += 1
-
-    if ema20 < ema50 and signal == "SELL":
-        score += 1
-
-    if signal == "BUY" and price > ema20:
-        score += 1
-
-    if signal == "SELL" and price < ema20:
-        score += 1
-
-    if signal == "BUY" and 55 <= rsi < 70:
-        score += 1
-
-    if signal == "SELL" and 30 < rsi <= 45:
-        score += 1
-
-    if signal == "WAIT":
-        strength = "NO CLEAR SIGNAL"
-    elif score >= 3:
-        strength = "STRONG"
-    elif score == 2:
-        strength = "MEDIUM"
-    else:
-        strength = "WEAK"
-
-    if signal == "BUY":
-        explanation = (
-            "Bullish EMA direction and RSI conditions agree."
-        )
-    elif signal == "SELL":
-        explanation = (
-            "Bearish EMA direction and RSI conditions agree."
-        )
-    else:
-        explanation = (
-            "The indicators do not show a clear entry."
-        )
-
-    last_time = pd.Timestamp(data.index[-1])
-
-    if last_time.tzinfo is None:
-        last_time = last_time.tz_localize("UTC")
-    else:
-        last_time = last_time.tz_convert("UTC")
-
-    now = pd.Timestamp.now(tz="UTC")
-
-    age_hours = (
-        now - last_time
-    ).total_seconds() / 3600
-
-    if age_hours < 0:
-        status = "INVALID FUTURE TIMESTAMP"
-        age_hours = abs(age_hours)
-    else:
-        status = (
-            "FRESH" if age_hours <= 2 else "OLD DATA"
-        )
-
-    return {
-        "signal": signal,
-        "price": price,
-        "rsi": rsi,
-        "rsi_status": rsi_status,
-        "trend": trend,
-        "support": support,
-        "resistance": resistance,
-        "strength": strength,
-        "explanation": explanation,
-        "entry": price,
-        "stop_loss": sl,
-        "tp1": tp1,
-        "tp2": tp2,
-        "age": age_hours,
-        "status": status,
-        "chart": data
-    }
+    return data
 
 
 # =====================================
-# NEWS AND ECONOMIC CALENDAR
+# SIGNAL HELPER
+# =====================================
+
+def make_signal(data, direction, reason, multiplier=1.5):
+
+    if data.empty or len(data) < 3:
+        return {
+            "signal": "WAIT",
+            "reason": "Insufficient data",
+            "entry": None,
+            "sl": None,
+            "tp1": None,
+            "tp2": None
+        }
+
+    last = data.iloc[-1]
+
+    price = float(last["Close"])
+    atr = float(last["ATR"])
+
+    if not np.isfinite(atr) or atr <= 0:
+        return {
+            "signal": "WAIT",
+            "reason": "ATR unavailable",
+            "entry": None,
+            "sl": None,
+            "tp1": None,
+            "tp2": None
+        }
+
+    if direction not in ["BUY", "SELL"]:
+        return {
+            "signal": "WAIT",
+            "reason": reason,
+            "entry": None,
+            "sl": None,
+            "tp1": None,
+            "tp2": None
+        }
+
+    risk_distance = atr * multiplier
+
+    if direction == "BUY":
+        sl = price - risk_distance
+        tp1 = price + risk_distance * 2
+        tp2 = price + risk_distance * 3
+    else:
+        sl = price + risk_distance
+        tp1 = price - risk_distance * 2
+        tp2 = price - risk_distance * 3
+
+    return {
+        "signal": direction,
+        "reason": reason,
+        "entry": price,
+        "sl": sl,
+        "tp1": tp1,
+        "tp2": tp2
+    }
+
+
+def wait_signal(reason):
+    return make_signal(
+        pd.DataFrame(),
+        "WAIT",
+        reason
+    )
+
+
+# =====================================
+# STRATEGY ENGINE
+# =====================================
+
+def strategy_analysis(name, data15, data5, data1h, data1d):
+
+    d15 = add_indicators(data15)
+    d5 = add_indicators(data5)
+    d1h = add_indicators(data1h)
+    d1d = add_indicators(data1d)
+
+    if name == STRATEGIES[0]:
+
+        if len(d15) < 55:
+            return wait_signal("Not enough 15-minute data")
+
+        last = d15.iloc[-1]
+
+        if (
+            last["EMA20"] > last["EMA50"]
+            and last["Low"] <= last["EMA20"]
+            and last["Close"] > last["EMA20"]
+            and 45 < last["RSI"] < 68
+        ):
+            return make_signal(
+                d15, "BUY",
+                "Bullish trend with a pullback to EMA20."
+            )
+
+        if (
+            last["EMA20"] < last["EMA50"]
+            and last["High"] >= last["EMA20"]
+            and last["Close"] < last["EMA20"]
+            and 32 < last["RSI"] < 55
+        ):
+            return make_signal(
+                d15, "SELL",
+                "Bearish trend with a pullback to EMA20."
+            )
+
+        return wait_signal("No confirmed EMA pullback")
+
+    # 2. ASIAN SESSION BREAKOUT AND RETEST
+
+    elif name == STRATEGIES[1]:
+
+        if len(d15) < 30:
+            return wait_signal("Not enough session data")
+
+        x = d15.copy()
+
+        if x.index.tz is None:
+            x.index = x.index.tz_localize("UTC")
+        else:
+            x.index = x.index.tz_convert("UTC")
+
+        today = x.index[-1].date()
+
+        today_data = x[
+            x.index.date == today
+        ]
+
+        asian = today_data[
+            (today_data.index.hour >= 0)
+            & (today_data.index.hour < 6)
+        ]
+
+        later = today_data[
+            today_data.index.hour >= 6
+        ]
+
+        if len(asian) < 4 or len(later) < 2:
+            return wait_signal(
+                "Asian session range not available yet"
+            )
+
+        high = asian["High"].max()
+        low = asian["Low"].min()
+
+        last = later.iloc[-1]
+        previous = later.iloc[-2]
+
+        atr = float(last["ATR"])
+
+        if not np.isfinite(atr) or atr <= 0:
+            return wait_signal("ATR unavailable")
+
+        tolerance = atr * 0.20
+
+        if (
+            previous["Close"] > high
+            and abs(last["Low"] - high) <= tolerance
+            and last["Close"] > high
+        ):
+            return make_signal(
+                d15, "BUY",
+                "Price broke above Asian range and retested its high."
+            )
+
+        if (
+            previous["Close"] < low
+            and abs(last["High"] - low) <= tolerance
+            and last["Close"] < low
+        ):
+            return make_signal(
+                d15, "SELL",
+                "Price broke below Asian range and retested its low."
+            )
+
+        return wait_signal(
+            "No confirmed Asian range breakout and retest"
+        )
+
+    # 3. SMC LIQUIDITY SWEEP + MSS + FVG
+
+    elif name == STRATEGIES[2]:
+
+        if len(d15) < 30:
+            return wait_signal("Not enough structure data")
+
+        last = d15.iloc[-1]
+        previous = d15.iloc[-2]
+
+        prior = d15.iloc[-22:-2]
+
+        if len(prior) < 15:
+            return wait_signal("Insufficient swing structure")
+
+        old_high = prior["High"].max()
+        old_low = prior["Low"].min()
+
+        bullish_sweep = (
+            last["Low"] < old_low
+            and last["Close"] > old_low
+        )
+
+        bearish_sweep = (
+            last["High"] > old_high
+            and last["Close"] < old_high
+        )
+
+        bullish_mss = (
+            last["Close"] >
+            d15["High"].iloc[-7:-2].max()
+        )
+
+        bearish_mss = (
+            last["Close"] <
+            d15["Low"].iloc[-7:-2].min()
+        )
+
+        bullish_fvg = (
+            last["Low"] > d15["High"].iloc[-3]
+        )
+
+        bearish_fvg = (
+            last["High"] < d15["Low"].iloc[-3]
+        )
+
+        if bullish_sweep and bullish_mss and bullish_fvg:
+            return make_signal(
+                d15, "BUY",
+                "Possible sell-side sweep, bullish structure shift and bullish gap."
+            )
+
+        if bearish_sweep and bearish_mss and bearish_fvg:
+            return make_signal(
+                d15, "SELL",
+                "Possible buy-side sweep, bearish structure shift and bearish gap."
+            )
+
+        return wait_signal(
+            "Sweep, structure shift and FVG conditions did not all agree"
+        )
+
+    # 4. BOLLINGER BAND + RSI
+
+    elif name == STRATEGIES[3]:
+
+        last = d15.iloc[-1]
+
+        if (
+            last["Close"] < last["BB_LOWER"]
+            and last["RSI"] < 30
+        ):
+            return make_signal(
+                d15, "BUY",
+                "Price below lower Bollinger Band with oversold RSI."
+            )
+
+        if (
+            last["Close"] > last["BB_UPPER"]
+            and last["RSI"] > 70
+        ):
+            return make_signal(
+                d15, "SELL",
+                "Price above upper Bollinger Band with overbought RSI."
+            )
+
+        return wait_signal(
+            "No Bollinger and RSI extreme combination"
+        )
+
+    # 5. HORIZONTAL SUPPORT AND RESISTANCE
+
+    elif name == STRATEGIES[4]:
+
+        if len(d15) < 45:
+            return wait_signal("Not enough range data")
+
+        last = d15.iloc[-1]
+
+        recent = d15.iloc[-41:-1]
+
+        support = recent["Low"].min()
+        resistance = recent["High"].max()
+
+        atr = float(last["ATR"])
+
+        if not np.isfinite(atr) or atr <= 0:
+            return wait_signal("ATR unavailable")
+
+        range_width = resistance - support
+
+        if range_width > atr * 8:
+            return wait_signal("Market does not appear range-bound")
+
+        bullish_candle = last["Close"] > last["Open"]
+        bearish_candle = last["Close"] < last["Open"]
+
+        if (
+            abs(last["Low"] - support) <= atr * 0.25
+            and bullish_candle
+            and last["RSI"] < 60
+        ):
+            return make_signal(
+                d15, "BUY",
+                "Price is reacting bullishly near horizontal support."
+            )
+
+        if (
+            abs(last["High"] - resistance) <= atr * 0.25
+            and bearish_candle
+            and last["RSI"] > 40
+        ):
+            return make_signal(
+                d15, "SELL",
+                "Price is reacting bearishly near horizontal resistance."
+            )
+
+        return wait_signal("No clear range boundary reaction")
+
+    # 6. PDH/PDL ENGULFING PRICE ACTION
+
+    elif name == STRATEGIES[5]:
+
+        if len(d1d) < 3 or len(d15) < 3:
+            return wait_signal("Daily or 15-minute data unavailable")
+
+        previous_day = d1d.iloc[-2]
+
+        pdh = previous_day["High"]
+        pdl = previous_day["Low"]
+
+        last = d15.iloc[-1]
+        previous = d15.iloc[-2]
+
+        bullish_engulfing = (
+            last["Close"] > last["Open"]
+            and previous["Close"] < previous["Open"]
+            and last["Close"] > previous["Open"]
+            and last["Open"] < previous["Close"]
+        )
+
+        bearish_engulfing = (
+            last["Close"] < last["Open"]
+            and previous["Close"] > previous["Open"]
+            and last["Close"] < previous["Open"]
+            and last["Open"] > previous["Close"]
+        )
+
+        atr = float(last["ATR"])
+
+        if not np.isfinite(atr) or atr <= 0:
+            return wait_signal("ATR unavailable")
+
+        if (
+            abs(last["Low"] - pdl) <= atr * 0.35
+            and bullish_engulfing
+        ):
+            return make_signal(
+                d15, "BUY",
+                "Bullish engulfing near previous-day low."
+            )
+
+        if (
+            abs(last["High"] - pdh) <= atr * 0.35
+            and bearish_engulfing
+        ):
+            return make_signal(
+                d15, "SELL",
+                "Bearish engulfing near previous-day high."
+            )
+
+        return wait_signal(
+            "No qualifying PDH/PDL engulfing pattern"
+        )
+
+    # 7. 5M 9/21/200 EMA CROSS
+
+    elif name == STRATEGIES[6]:
+
+        if len(d5) < 205:
+            return wait_signal(
+                "5-minute 200 EMA needs more data"
+            )
+
+        last = d5.iloc[-1]
+        previous = d5.iloc[-2]
+
+        if (
+            last["EMA9"] > last["EMA21"]
+            and previous["EMA9"] <= previous["EMA21"]
+            and last["Close"] > last["EMA200"]
+        ):
+            return make_signal(
+                d5, "BUY",
+                "5-minute bullish 9/21 EMA cross above EMA200."
+            )
+
+        if (
+            last["EMA9"] < last["EMA21"]
+            and previous["EMA9"] >= previous["EMA21"]
+            and last["Close"] < last["EMA200"]
+        ):
+            return make_signal(
+                d5, "SELL",
+                "5-minute bearish 9/21 EMA cross below EMA200."
+            )
+
+        return wait_signal("No qualifying 5-minute EMA cross")
+
+    # 8. DAILY FIBONACCI STRUCTURE
+
+    elif name == STRATEGIES[7]:
+
+        if len(d1d) < 60:
+            return wait_signal("Not enough daily history")
+
+        last = d1d.iloc[-1]
+
+        swing = d1d.iloc[-31:-1]
+
+        high = swing["High"].max()
+        low = swing["Low"].min()
+
+        distance = high - low
+
+        if distance <= 0:
+            return wait_signal("Invalid Fibonacci range")
+
+        fib_382 = high - distance * 0.382
+        fib_618 = high - distance * 0.618
+
+        price = last["Close"]
+
+        if (
+            last["EMA50"] > last["EMA200"]
+            and fib_618 <= price <= fib_382
+            and last["RSI"] > 45
+        ):
+            return make_signal(
+                d1d, "BUY",
+                "Bullish daily structure with price in the 38.2%-61.8% retracement zone.",
+                2
+            )
+
+        if (
+            last["EMA50"] < last["EMA200"]
+            and high - distance * 0.382 <= price <= high - distance * 0.618
+            and last["RSI"] < 55
+        ):
+            return make_signal(
+                d1d, "SELL",
+                "Bearish daily structure near a Fibonacci retracement zone.",
+                2
+            )
+
+        return wait_signal("No qualifying daily Fibonacci setup")
+
+    # 9. HIGH IMPACT NEWS STRADDLE
+
+    elif name == STRATEGIES[8]:
+
+        return wait_signal(
+            "Not automated: RSS headlines do not provide a verified "
+            "scheduled event time, spread or broker execution data. "
+            "Do not place automatic straddle orders."
+        )
+
+    # 10. GOLDEN / DEATH CROSS
+
+    elif name == STRATEGIES[9]:
+
+        if len(d1d) < 205:
+            return wait_signal("Daily 200 EMA needs more history")
+
+        last = d1d.iloc[-1]
+        previous = d1d.iloc[-2]
+
+        if (
+            last["EMA50"] > last["EMA200"]
+            and previous["EMA50"] <= previous["EMA200"]
+        ):
+            return make_signal(
+                d1d, "BUY",
+                "Daily golden cross: EMA50 crossed above EMA200.",
+                2
+            )
+
+        if (
+            last["EMA50"] < last["EMA200"]
+            and previous["EMA50"] >= previous["EMA200"]
+        ):
+            return make_signal(
+                d1d, "SELL",
+                "Daily death cross: EMA50 crossed below EMA200.",
+                2
+            )
+
+        return wait_signal("No new daily golden/death cross")
+
+    # 11. MACD DIVERGENCE
+
+    elif name == STRATEGIES[10]:
+
+        if len(d15) < 40:
+            return wait_signal("Not enough MACD history")
+
+        recent = d15.iloc[-20:]
+        earlier = d15.iloc[-40:-20]
+
+        price_recent = recent["Close"].min()
+        price_earlier = earlier["Close"].min()
+
+        macd_recent = recent["MACD_HIST"].min()
+        macd_earlier = earlier["MACD_HIST"].min()
+
+        high_recent = recent["Close"].max()
+        high_earlier = earlier["Close"].max()
+
+        macd_high_recent = recent["MACD_HIST"].max()
+        macd_high_earlier = earlier["MACD_HIST"].max()
+
+        if (
+            price_recent < price_earlier
+            and macd_recent > macd_earlier
+            and d15.iloc[-1]["MACD_HIST"] > 0
+        ):
+            return make_signal(
+                d15, "BUY",
+                "Possible bullish MACD divergence."
+            )
+
+        if (
+            high_recent > high_earlier
+            and macd_high_recent < macd_high_earlier
+            and d15.iloc[-1]["MACD_HIST"] < 0
+        ):
+            return make_signal(
+                d15, "SELL",
+                "Possible bearish MACD divergence."
+            )
+
+        return wait_signal("No qualifying MACD divergence")
+
+    # 12. ICHIMOKU CLOUD BREAKOUT
+
+    elif name == STRATEGIES[11]:
+
+        if len(d15) < 60:
+            return wait_signal("Not enough Ichimoku history")
+
+        conversion = (
+            d15["High"].rolling(9).max()
+            + d15["Low"].rolling(9).min()
+        ) / 2
+
+        base = (
+            d15["High"].rolling(26).max()
+            + d15["Low"].rolling(26).min()
+        ) / 2
+
+        span_a = (conversion + base) / 2
+
+        span_b = (
+            d15["High"].rolling(52).max()
+            + d15["Low"].rolling(52).min()
+        ) / 2
+
+        last = d15.iloc[-1]
+
+        cloud_top = max(
+            float(span_a.iloc[-1]),
+            float(span_b.iloc[-1])
+        )
+
+        cloud_bottom = min(
+            float(span_a.iloc[-1]),
+            float(span_b.iloc[-1])
+        )
+
+        if (
+            last["Close"] > cloud_top
+            and conversion.iloc[-1] > base.iloc[-1]
+        ):
+            return make_signal(
+                d15, "BUY",
+                "Price is above the Ichimoku cloud with bullish conversion/base lines."
+            )
+
+        if (
+            last["Close"] < cloud_bottom
+            and conversion.iloc[-1] < base.iloc[-1]
+        ):
+            return make_signal(
+                d15, "SELL",
+                "Price is below the Ichimoku cloud with bearish conversion/base lines."
+            )
+
+        return wait_signal("No Ichimoku cloud breakout")
+
+    # 13. PIVOT POINT BOUNCE / BREAKOUT
+
+    elif name == STRATEGIES[12]:
+
+        if len(d1d) < 3:
+            return wait_signal("Previous daily candle unavailable")
+
+        previous = d1d.iloc[-2]
+
+        pivot = (
+            previous["High"]
+            + previous["Low"]
+            + previous["Close"]
+        ) / 3
+
+        r1 = 2 * pivot - previous["Low"]
+        s1 = 2 * pivot - previous["High"]
+
+        last = d15.iloc[-1]
+        prior = d15.iloc[-2]
+
+        if (
+            prior["Close"] <= pivot
+            and last["Close"] > pivot
+            and last["Close"] > last["Open"]
+        ):
+            return make_signal(
+                d15, "BUY",
+                "Bullish pivot point breakout."
+            )
+
+        if (
+            prior["Close"] >= pivot
+            and last["Close"] < pivot
+            and last["Close"] < last["Open"]
+        ):
+            return make_signal(
+                d15, "SELL",
+                "Bearish pivot point breakout."
+            )
+
+        if (
+            abs(last["Low"] - s1) < last["ATR"] * 0.2
+            and last["Close"] > last["Open"]
+        ):
+            return make_signal(
+                d15, "BUY",
+                "Bullish reaction near daily S1."
+            )
+
+        if (
+            abs(last["High"] - r1) < last["ATR"] * 0.2
+            and last["Close"] < last["Open"]
+        ):
+            return make_signal(
+                d15, "SELL",
+                "Bearish reaction near daily R1."
+            )
+
+        return wait_signal("No pivot point setup")
+
+    # 14. OPENING RANGE BREAKOUT
+
+    elif name == STRATEGIES[13]:
+
+        if len(d15) < 20:
+            return wait_signal("Not enough opening range data")
+
+        opening_hour = st.session_state.get(
+            "orb_hour", 7
+        )
+
+        x = d15.copy()
+
+        if x.index.tz is None:
+            x.index = x.index.tz_localize("UTC")
+        else:
+            x.index = x.index.tz_convert("UTC")
+
+        today = x.index[-1].date()
+
+        today_data = x[
+            x.index.date == today
+        ]
+
+        opening = today_data[
+            today_data.index.hour == opening_hour
+        ]
+
+        later = today_data[
+            today_data.index.hour > opening_hour
+        ]
+
+        if len(opening) < 1 or len(later) < 2:
+            return wait_signal(
+                "Opening range or later candles unavailable"
+            )
+
+        range_high = opening["High"].max()
+        range_low = opening["Low"].min()
+
+        last = later.iloc[-1]
+        previous = later.iloc[-2]
+
+        atr = float(last["ATR"])
+
+        if not np.isfinite(atr) or atr <= 0:
+            return wait_signal("ATR unavailable")
+
+        tolerance = atr * 0.2
+
+        if (
+            previous["Close"] > range_high
+            and abs(last["Low"] - range_high) <= tolerance
+            and last["Close"] > range_high
+        ):
+            return make_signal(
+                d15, "BUY",
+                "Opening range breakout with bullish retest."
+            )
+
+        if (
+            previous["Close"] < range_low
+            and abs(last["High"] - range_low) <= tolerance
+            and last["Close"] < range_low
+        ):
+            return make_signal(
+                d15, "SELL",
+                "Opening range breakdown with bearish retest."
+            )
+
+        return wait_signal("No confirmed opening range retest")
+
+    return wait_signal("Strategy not recognised")
+
+
+# =====================================
+# NEWS FUNCTIONS
 # =====================================
 
 @st.cache_data(ttl=300)
@@ -302,32 +964,19 @@ def classify_impact(text):
     text = text.lower()
 
     high_words = [
-        "interest rate",
-        "rate decision",
-        "central bank",
-        "nonfarm payroll",
-        "non-farm payroll",
-        "nfp",
-        "cpi",
-        "core inflation",
-        "inflation rate",
-        "fomc",
-        "federal reserve",
-        "ecb",
-        "boe",
-        "boj",
-        "rba",
-        "gdp",
+        "interest rate", "rate decision",
+        "central bank", "nonfarm payroll",
+        "non-farm payroll", "nfp", "cpi",
+        "core inflation", "inflation rate",
+        "fomc", "federal reserve", "ecb",
+        "boe", "boj", "rba", "gdp",
         "unemployment rate"
     ]
 
     medium_words = [
-        "retail sales",
-        "manufacturing",
-        "pmi",
-        "trade balance",
-        "employment change",
-        "wages",
+        "retail sales", "manufacturing",
+        "pmi", "trade balance",
+        "employment change", "wages",
         "consumer confidence"
     ]
 
@@ -343,15 +992,10 @@ def classify_impact(text):
 def find_currencies(text):
 
     text = text.upper()
-
     found = []
 
     for currency in CURRENCIES:
-
-        if re.search(
-            r"\b" + currency + r"\b",
-            text
-        ):
+        if re.search(r"\b" + currency + r"\b", text):
             found.append(currency)
 
     return found
@@ -402,21 +1046,19 @@ def analyze_news_text(text):
     matches = []
 
     for currency, keywords in effects.items():
-
         if any(word in text_lower for word in keywords):
             matches.append(currency)
 
     if not matches:
         return (
-            "No major currency could be identified "
-            "from the headline. Read the full article."
+            "No major currency identified. "
+            "Read the full article."
         )
 
     return (
         "Potentially relevant currencies: "
         + ", ".join(matches)
-        + ". This is a keyword match, not a prediction "
-        "of whether those currencies will rise or fall."
+        + ". This is a keyword match, not a market prediction."
     )
 
 
@@ -424,13 +1066,11 @@ def analyze_news_text(text):
 # TABS
 # =====================================
 
-tab1, tab2, tab3 = st.tabs(
-    [
-        "💬 AI CHAT",
-        "📊 TRADING TERMINAL",
-        "📰 NEWS CENTRE"
-    ]
-)
+tab1, tab2, tab3 = st.tabs([
+    "💬 AI CHAT",
+    "📊 TRADING TERMINAL",
+    "📰 NEWS CENTRE"
+])
 
 
 # =====================================
@@ -442,24 +1082,20 @@ with tab1:
     st.subheader("Chat with LOPEZ FX AI")
 
     st.write(
-        "Ask about forex, indicators, risk management "
-        "or market analysis."
+        "Ask about forex, strategies, indicators "
+        "or risk management."
     )
 
     if "messages" not in st.session_state:
-
-        st.session_state.messages = [
-            {
-                "role": "assistant",
-                "content": (
-                    "Hello! Welcome to LOPEZ FX AI. "
-                    "Ask me about the markets."
-                )
-            }
-        ]
+        st.session_state.messages = [{
+            "role": "assistant",
+            "content": (
+                "Hello! Welcome to LOPEZ FX AI. "
+                "Ask me about trading strategies or risk management."
+            )
+        }]
 
     for message in st.session_state.messages:
-
         with st.chat_message(message["role"]):
             st.write(message["content"])
 
@@ -469,47 +1105,51 @@ with tab1:
 
     if question:
 
-        st.session_state.messages.append(
-            {
-                "role": "user",
-                "content": question
-            }
-        )
+        st.session_state.messages.append({
+            "role": "user",
+            "content": question
+        })
 
-        answer = (
-            "I can explain forex concepts, indicators "
-            "and risk management. Use the Trading Terminal "
-            "to scan markets."
-        )
+        q = question.lower()
 
-        if "risk" in question.lower():
-
+        if "risk" in q:
             answer = (
-                "Always protect your capital. Use a stop loss "
+                "Risk management protects your account. "
+                "Set a stop loss, calculate position size, "
                 "and test strategies on a demo account."
             )
 
-        elif "rsi" in question.lower():
+        elif "strategy" in q:
+            answer = (
+                "LOPEZ FX AI includes 14 strategy screens. "
+                "Each strategy can return BUY, SELL or WAIT. "
+                "These are rule-based tests, not guaranteed predictions."
+            )
 
+        elif "rsi" in q:
             answer = (
                 "RSI above 70 is often called overbought. "
                 "RSI below 30 is often called oversold. "
                 "RSI should not be used alone."
             )
 
-        elif "ema" in question.lower():
-
+        elif "ema" in q:
             answer = (
-                "EMA20 and EMA50 help study market direction. "
-                "EMA20 above EMA50 can indicate bullish momentum."
+                "Moving averages help identify trend direction. "
+                "A moving average cross can lag behind price."
             )
 
-        st.session_state.messages.append(
-            {
-                "role": "assistant",
-                "content": answer
-            }
-        )
+        else:
+            answer = (
+                "I can explain forex strategies, indicators "
+                "and risk management. Use the Trading Terminal "
+                "to run the strategy scanner."
+            )
+
+        st.session_state.messages.append({
+            "role": "assistant",
+            "content": answer
+        })
 
         st.rerun()
 
@@ -520,113 +1160,355 @@ with tab1:
 
 with tab2:
 
-    st.subheader("Market Scanner")
+    st.subheader("14-Strategy Trading Terminal")
 
     selected = st.selectbox(
         "Choose a market",
         list(MARKETS.keys())
     )
 
+    st.caption(
+        "Strategy timeframes vary. The scanner retrieves "
+        "5-minute, 15-minute, 1-hour and daily data."
+    )
+
+    st.session_state["orb_hour"] = st.selectbox(
+        "ORB opening hour (UTC)",
+        list(range(24)),
+        index=7,
+        help="Choose the UTC hour used to define the opening range."
+    )
+
     if st.button(
-        "🔍 ANALYZE MARKET",
+        "🚀 RUN 14 STRATEGIES",
         use_container_width=True
     ):
 
-        with st.spinner("Analyzing market data..."):
+        symbol = MARKETS[selected]
 
-            result = analyze(MARKETS[selected])
+        with st.spinner(
+            "Loading market data and testing strategies..."
+        ):
 
-        if result is None:
+            d15 = get_data(symbol, "15m", "5d")
+            d5 = get_data(symbol, "5m", "5d")
+            d1h = get_data(symbol, "1h", "30d")
+            d1d = get_data(symbol, "1d", "2y")
 
-            st.error(
-                "Market data unavailable. Try again later."
-            )
+            results = []
 
-        else:
+            if not d15.empty:
 
-            st.session_state["last_result"] = result
-            st.session_state["last_market"] = selected
+                for strategy in STRATEGIES:
 
-    if "last_result" in st.session_state:
+                    try:
+                        result = strategy_analysis(
+                            strategy,
+                            d15,
+                            d5,
+                            d1h,
+                            d1d
+                        )
 
-        result = st.session_state["last_result"]
-        market = st.session_state["last_market"]
+                    except Exception as error:
+                        result = wait_signal(
+                            "Could not calculate: " + str(error)
+                        )
 
-        st.subheader(market)
+                    results.append({
+                        "Strategy": strategy,
+                        **result
+                    })
 
-        st.metric("SIGNAL", result["signal"])
+            st.session_state["strategy_results"] = results
+            st.session_state["strategy_market"] = selected
 
-        st.metric(
-            "LATEST PRICE",
-            f'{result["price"]:.5f}'
-        )
+            st.session_state["market_data"] = d15
 
-        st.metric(
-            "RSI",
-            f'{result["rsi"]:.2f}'
-        )
+    if "strategy_results" in st.session_state:
 
-        st.write("### Market direction")
-        st.write(result["trend"])
+        results = st.session_state["strategy_results"]
+        market = st.session_state["strategy_market"]
 
-        st.write("### RSI interpretation")
-        st.write(result["rsi_status"])
+        st.subheader("Results: " + market)
 
-        st.write("### Signal strength")
-        st.write(result["strength"])
+        if not results:
 
-        st.write("### Support and resistance")
-
-        st.write(
-            f'Support: {result["support"]:.5f}'
-        )
-
-        st.write(
-            f'Resistance: {result["resistance"]:.5f}'
-        )
-
-        st.info(result["explanation"])
-
-        if result["status"] == "FRESH":
-            st.success("Data status: FRESH")
-        elif result["status"] == "OLD DATA":
-            st.error(
-                f'Data status: OLD DATA '
-                f'({result["age"]:.1f} hours old)'
-            )
-        else:
-            st.error("Invalid future timestamp")
-
-        if result["signal"] != "WAIT":
-
-            st.write(
-                f'**Entry:** {result["entry"]:.5f}'
-            )
-
-            st.write(
-                f'**Stop Loss:** {result["stop_loss"]:.5f}'
-            )
-
-            st.write(
-                f'**Take Profit 1:** {result["tp1"]:.5f}'
-            )
-
-            st.write(
-                f'**Take Profit 2:** {result["tp2"]:.5f}'
-            )
+            st.error("No market data was returned.")
 
         else:
 
-            st.info(
-                "No clear entry. Waiting is safer "
-                "than forcing a trade."
+            result_df = pd.DataFrame(results)
+
+            buy_count = sum(
+                1 for r in results
+                if r["signal"] == "BUY"
             )
 
-        chart_data = result["chart"][
-            ["Close", "EMA20", "EMA50"]
-        ].copy()
+            sell_count = sum(
+                1 for r in results
+                if r["signal"] == "SELL"
+            )
 
-        st.line_chart(chart_data)
+            wait_count = sum(
+                1 for r in results
+                if r["signal"] == "WAIT"
+            )
+
+            c1, c2, c3 = st.columns(3)
+
+            c1.metric("BUY", buy_count)
+            c2.metric("SELL", sell_count)
+            c3.metric("WAIT", wait_count)
+
+            st.dataframe(
+                result_df[
+                    ["Strategy", "signal", "reason"]
+                ].rename(columns={
+                    "signal": "Signal",
+                    "reason": "Explanation"
+                }),
+                use_container_width=True,
+                hide_index=True
+            )
+
+            if buy_count >= 8 and buy_count > sell_count:
+                st.success(
+                    "BUY agreement: at least 8 strategies show BUY. "
+                    "This is not proof of a profitable trade."
+                )
+
+            elif sell_count >= 8 and sell_count > buy_count:
+                st.error(
+                    "SELL agreement: at least 8 strategies show SELL. "
+                    "This is not proof of a profitable trade."
+                )
+
+            else:
+                st.warning(
+                    "NO STRONG AGREEMENT — WAIT. "
+                    "Strategies do not show sufficient agreement."
+                )
+
+            st.divider()
+
+            st.subheader("Strategy detail")
+
+            chosen_strategy = st.selectbox(
+                "Choose a strategy to inspect",
+                STRATEGIES
+            )
+
+            chosen = next(
+                r for r in results
+                if r["Strategy"] == chosen_strategy
+            )
+
+            st.metric(
+                "Strategy signal",
+                chosen["signal"]
+            )
+
+            st.write(chosen["reason"])
+
+            if chosen["signal"] != "WAIT":
+
+                st.write(
+                    f'Entry: {chosen["entry"]:.5f}'
+                )
+
+                st.write(
+                    f'Stop Loss: {chosen["sl"]:.5f}'
+                )
+
+                st.write(
+                    f'Take Profit 1: {chosen["tp1"]:.5f}'
+                )
+
+                st.write(
+                    f'Take Profit 2: {chosen["tp2"]:.5f}'
+                )
+
+            # =================================
+            # RISK MANAGER
+            # =================================
+
+            st.divider()
+            st.subheader("💰 USD Risk Management Calculator")
+
+            st.caption(
+                "This calculator is not connected to your broker. "
+                "Enter the account and instrument specifications yourself."
+            )
+
+            col1, col2 = st.columns(2)
+
+            with col1:
+
+                balance = st.number_input(
+                    "Account balance (USD)",
+                    min_value=1.0,
+                    value=1000.0,
+                    step=50.0
+                )
+
+                risk_percent = st.number_input(
+                    "Risk per trade (%)",
+                    min_value=0.1,
+                    max_value=5.0,
+                    value=0.5,
+                    step=0.1
+                )
+
+                daily_loss_percent = st.number_input(
+                    "Today's loss so far (%)",
+                    min_value=0.0,
+                    max_value=100.0,
+                    value=0.0,
+                    step=0.25
+                )
+
+            with col2:
+
+                daily_limit = st.number_input(
+                    "Daily loss limit (%)",
+                    min_value=0.5,
+                    max_value=10.0,
+                    value=2.0,
+                    step=0.5
+                )
+
+                pip_size = st.number_input(
+                    "Price movement per pip",
+                    min_value=0.000001,
+                    value=(
+                        0.01 if "JPY" in selected
+                        else 0.01 if selected == "XAUUSD"
+                        else 0.0001
+                    ),
+                    format="%.6f"
+                )
+
+                pip_value = st.number_input(
+                    "USD value per pip for 1.00 lot",
+                    min_value=0.01,
+                    value=10.0,
+                    step=0.5,
+                    help=(
+                        "Enter the value from your broker's contract "
+                        "specifications. Do not assume this is correct "
+                        "for every instrument."
+                    )
+                )
+
+            risk_usd = balance * risk_percent / 100
+            daily_loss_usd = balance * daily_loss_percent / 100
+            daily_limit_usd = balance * daily_limit / 100
+
+            st.write(
+                f"Risk amount per trade: **${risk_usd:.2f}**"
+            )
+
+            st.write(
+                f"Daily loss so far: **${daily_loss_usd:.2f}**"
+            )
+
+            st.write(
+                f"Daily loss limit: **${daily_limit_usd:.2f}**"
+            )
+
+            if daily_loss_percent >= daily_limit:
+
+                st.error(
+                    "DAILY LOSS LIMIT REACHED. "
+                    "Stop trading for the day."
+                )
+
+            elif chosen["signal"] == "WAIT":
+
+                st.info(
+                    "No position size calculated because "
+                    "this strategy currently says WAIT."
+                )
+
+            else:
+
+                entry = chosen["entry"]
+                stop = chosen["sl"]
+
+                stop_distance = abs(entry - stop)
+
+                stop_pips = stop_distance / pip_size
+
+                if stop_pips <= 0:
+
+                    st.error("Invalid stop-loss distance.")
+
+                else:
+
+                    position_lots = (
+                        risk_usd /
+                        (stop_pips * pip_value)
+                    )
+
+                    reward_distance = abs(
+                        chosen["tp1"] - entry
+                    )
+
+                    reward_risk = (
+                        reward_distance / stop_distance
+                    )
+
+                    st.metric(
+                        "Estimated position size",
+                        f"{position_lots:.3f} lots"
+                    )
+
+                    st.metric(
+                        "Stop distance",
+                        f"{stop_pips:.1f} pips"
+                    )
+
+                    st.metric(
+                        "Risk amount",
+                        f"${risk_usd:.2f}"
+                    )
+
+                    st.metric(
+                        "TP1 risk/reward",
+                        f"1:{reward_risk:.2f}"
+                    )
+
+                    if reward_risk < 2:
+                        st.warning(
+                            "Risk/reward is below 1:2. "
+                            "Consider waiting for a better setup."
+                        )
+
+                    st.warning(
+                        "Position size is only an estimate. "
+                        "Spread, commission, slippage, contract size "
+                        "and broker minimum lot rules can change the result."
+                    )
+
+            # =================================
+            # CHART
+            # =================================
+
+            st.divider()
+            st.subheader("15-minute market chart")
+
+            chart = add_indicators(
+                st.session_state["market_data"]
+            )
+
+            if not chart.empty:
+
+                st.line_chart(
+                    chart[
+                        ["Close", "EMA20", "EMA50"]
+                    ]
+                )
 
     st.divider()
 
@@ -638,41 +1520,79 @@ with tab2:
     ):
 
         rows = []
-
         progress = st.progress(0)
 
-        market_items = list(MARKETS.items())
-
-        for i, (name, symbol) in enumerate(market_items):
+        for i, (name, symbol) in enumerate(
+            MARKETS.items()
+        ):
 
             try:
 
-                result = analyze(symbol)
+                d15 = get_data(symbol, "15m", "5d")
+                d5 = get_data(symbol, "5m", "5d")
+                d1h = get_data(symbol, "1h", "30d")
+                d1d = get_data(symbol, "1d", "2y")
 
-                if result:
+                if not d15.empty:
+
+                    votes = {
+                        "BUY": 0,
+                        "SELL": 0,
+                        "WAIT": 0
+                    }
+
+                    for strategy in STRATEGIES:
+
+                        try:
+                            result = strategy_analysis(
+                                strategy,
+                                d15,
+                                d5,
+                                d1h,
+                                d1d
+                            )
+
+                            votes[result["signal"]] += 1
+
+                        except Exception:
+                            votes["WAIT"] += 1
+
+                    if (
+                        votes["BUY"] >= 8
+                        and votes["BUY"] > votes["SELL"]
+                    ):
+                        combined = "BUY"
+
+                    elif (
+                        votes["SELL"] >= 8
+                        and votes["SELL"] > votes["BUY"]
+                    ):
+                        combined = "SELL"
+
+                    else:
+                        combined = "WAIT"
 
                     rows.append({
                         "Market": name,
-                        "Signal": result["signal"],
-                        "Trend": result["trend"],
-                        "Price": result["price"],
-                        "RSI": round(result["rsi"], 2),
-                        "Strength": result["strength"],
-                        "Data": result["status"]
+                        "Combined": combined,
+                        "BUY": votes["BUY"],
+                        "SELL": votes["SELL"],
+                        "WAIT": votes["WAIT"]
                     })
 
             except Exception:
                 pass
 
             progress.progress(
-                (i + 1) / len(market_items)
+                (i + 1) / len(MARKETS)
             )
 
         if rows:
 
             st.dataframe(
                 pd.DataFrame(rows),
-                use_container_width=True
+                use_container_width=True,
+                hide_index=True
             )
 
         else:
@@ -696,7 +1616,6 @@ with tab3:
         "🔄 REFRESH NEWS AND CALENDAR",
         use_container_width=True
     ):
-
         get_feed.clear()
 
     selected_currencies = st.multiselect(
@@ -705,24 +1624,17 @@ with tab3:
         default=CURRENCIES
     )
 
-    news_section, calendar_section, analysis_section = st.tabs(
-        [
-            "📰 Forex Headlines",
-            "📅 Economic Calendar",
-            "🔎 News Analysis"
-        ]
-    )
-
-    # ---------------------------------
-    # FOREX HEADLINES
-    # ---------------------------------
+    news_section, calendar_section, analysis_section = st.tabs([
+        "📰 Forex Headlines",
+        "📅 Economic Calendar",
+        "🔎 News Analysis"
+    ])
 
     with news_section:
 
         st.subheader("Latest Forex Headlines")
 
         with st.spinner("Loading Forex headlines..."):
-
             news_articles = get_feed(NEWS_URL)
 
         filtered_news = []
@@ -730,19 +1642,20 @@ with tab3:
         for article in news_articles:
 
             text = (
-                article["title"] + " " + article["summary"]
+                article["title"] + " "
+                + article["summary"]
             )
 
             mentioned = find_currencies(text)
 
-            if not selected_currencies:
-                continue
-
             if (
-                not mentioned
-                or any(
-                    currency in selected_currencies
-                    for currency in mentioned
+                selected_currencies
+                and (
+                    not mentioned
+                    or any(
+                        currency in selected_currencies
+                        for currency in mentioned
+                    )
                 )
             ):
                 filtered_news.append(article)
@@ -756,14 +1669,13 @@ with tab3:
             for article in filtered_news:
 
                 text = (
-                    article["title"] + " " + article["summary"]
+                    article["title"] + " "
+                    + article["summary"]
                 )
 
                 mentioned = find_currencies(text)
 
-                st.markdown(
-                    "### " + article["title"]
-                )
+                st.markdown("### " + article["title"])
 
                 if article["published"]:
                     st.caption(article["published"])
@@ -779,9 +1691,7 @@ with tab3:
                     + classify_impact(text)
                 )
 
-                st.write(
-                    analyze_news_text(text)
-                )
+                st.write(analyze_news_text(text))
 
                 if article["summary"]:
                     st.write(article["summary"])
@@ -800,21 +1710,16 @@ with tab3:
                 "is temporarily unavailable."
             )
 
-    # ---------------------------------
-    # ECONOMIC CALENDAR
-    # ---------------------------------
-
     with calendar_section:
 
         st.subheader("Economic Calendar Events")
 
         st.caption(
-            "Events come from the Myfxbook calendar RSS feed. "
-            "This feed may not contain every event or every data figure."
+            "This RSS feed may not contain every event, "
+            "event value or verified event time."
         )
 
         with st.spinner("Loading calendar events..."):
-
             calendar_events = get_feed(CALENDAR_URL)
 
         filtered_events = []
@@ -822,19 +1727,20 @@ with tab3:
         for event in calendar_events:
 
             text = (
-                event["title"] + " " + event["summary"]
+                event["title"] + " "
+                + event["summary"]
             )
 
             mentioned = find_currencies(text)
 
-            if not selected_currencies:
-                continue
-
             if (
-                not mentioned
-                or any(
-                    currency in selected_currencies
-                    for currency in mentioned
+                selected_currencies
+                and (
+                    not mentioned
+                    or any(
+                        currency in selected_currencies
+                        for currency in mentioned
+                    )
                 )
             ):
                 filtered_events.append(event)
@@ -848,18 +1754,16 @@ with tab3:
             for event in filtered_events:
 
                 text = (
-                    event["title"] + " " + event["summary"]
+                    event["title"] + " "
+                    + event["summary"]
                 )
 
-                mentioned = find_currencies(text)
-                impact = classify_impact(text)
-
-                st.markdown(
-                    "### " + event["title"]
-                )
+                st.markdown("### " + event["title"])
 
                 if event["published"]:
                     st.caption(event["published"])
+
+                mentioned = find_currencies(text)
 
                 if mentioned:
                     st.write(
@@ -867,16 +1771,16 @@ with tab3:
                     )
 
                 st.write(
-                    "Screening category: " + impact
+                    "Screening category: "
+                    + classify_impact(text)
                 )
 
                 if event["summary"]:
                     st.write(event["summary"])
 
                 st.caption(
-                    "Actual: Not supplied by this feed | "
-                    "Forecast: Not supplied by this feed | "
-                    "Previous: Not supplied by this feed"
+                    "Actual, forecast and previous values "
+                    "are not verified by this display."
                 )
 
                 if event["link"]:
@@ -893,18 +1797,9 @@ with tab3:
                 "feed is temporarily unavailable."
             )
 
-    # ---------------------------------
-    # NEWS ANALYSIS
-    # ---------------------------------
-
     with analysis_section:
 
         st.subheader("News-to-Market Analysis")
-
-        st.write(
-            "Paste a news headline or economic announcement "
-            "to identify potentially affected currencies."
-        )
 
         user_news = st.text_area(
             "Paste news here",
@@ -922,17 +1817,13 @@ with tab3:
                 st.write("### Currency screening")
 
                 if matches:
-
                     st.write(
                         "Potentially affected currencies: "
                         + ", ".join(matches)
                     )
-
                 else:
-
                     st.info(
-                        "No major currency code was identified. "
-                        "Check the headline and its context."
+                        "No major currency code was identified."
                     )
 
                 st.write("### Impact screening")
@@ -948,10 +1839,9 @@ with tab3:
                 )
 
                 st.warning(
-                    "This is keyword-based screening, not an "
-                    "AI prediction. Actual market direction depends "
-                    "on the data, expectations, positioning and "
-                    "broader market conditions."
+                    "Keyword screening is not an AI prediction. "
+                    "Actual market direction depends on the data, "
+                    "expectations and broader market conditions."
                 )
 
             else:
@@ -969,6 +1859,6 @@ st.divider()
 
 st.caption(
     "LOPEZ FX AI | Educational analysis only. "
-    "Market signals and news screening are not guarantees. "
-    "Verify data independently and test on a demo account."
+    "Signals are rule-based strategy tests, not guaranteed predictions. "
+    "Verify data independently and use demo testing."
 )
