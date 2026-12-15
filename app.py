@@ -178,7 +178,13 @@ def analyze(symbol):
         last_time = last_time.tz_convert("UTC")
 
     now = pd.Timestamp.now(tz="UTC")
-    age_hours = max(0, (now - last_time).total_seconds() / 3600)
+    raw_age_hours = (now - last_time).total_seconds() / 3600
+
+if raw_age_hours < 0:
+    age_hours = abs(raw_age_hours)
+    status = "INVALID FUTURE TIMESTAMP"
+else:
+    age_hours = raw_age_hours
     status = "FRESH" if age_hours <= 2 else "OLD DATA"
 
     chart_data = data[["Close", "EMA20", "EMA50"]].tail(100).copy()
