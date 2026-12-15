@@ -2,7 +2,7 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 from datetime import datetime, timezone
-
+import feedparser
 st.set_page_config(
     page_title="LOPEZ FX AI",
     page_icon="📈",
