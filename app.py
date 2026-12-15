@@ -1,902 +1,820 @@
 import streamlit as st
-import yfinance as yf
 import pandas as pd
 import numpy as np
-import feedparser
+import yfinance as yf
+import plotly.graph_objects as go
 
-from datetime import datetime
-from zoneinfo import ZoneInfo
+from datetime import datetime, timezone
 
-try:
-    from streamlit_autorefresh import st_autorefresh
-except ImportError:
-    st_autorefresh = None
-
-
-# ============================================================
-# LOPEZ FX AI PRO — MULTI-STRATEGY + SMC/ICT ENHANCED
-# Experimental market analysis only. No trade execution.
-# ============================================================
+# ==========================================
+# LOPEZ FX AI
+# Combined Forex Analysis Terminal
+# ==========================================
 
 st.set_page_config(
-    page_title="LOPEZ FX AI PRO",
+    page_title="LOPEZ FX AI",
     page_icon="📈",
-    layout="wide",
-    initial_sidebar_state="expanded",
+    layout="wide"
 )
 
-TZ = ZoneInfo("Africa/Nairobi")
+st.title("📈 LOPEZ FX AI")
+st.caption(
+    "AI-assisted market analysis | SMC | "
+    "Market Structure | Liquidity | Risk Management"
+)
+
+# ==========================================
+# MARKET SETTINGS
+# ==========================================
 
 MARKETS = {
-    "EURUSD": "EURUSD=X",
-    "GBPUSD": "GBPUSD=X",
-    "USDJPY": "JPY=X",
-    "USDCHF": "CHF=X",
-    "AUDUSD": "AUDUSD=X",
-    "NZDUSD": "NZDUSD=X",
-    "USDCAD": "CAD=X",
-    "EURJPY": "EURJPY=X",
-    "GBPJPY": "GBPJPY=X",
-    "EURGBP": "EURGBP=X",
-    "AUDJPY": "AUDJPY=X",
-    "GBPCAD": "GBPCAD=X",
-    "EURCAD": "EURCAD=X",
-    "XAUUSD": "GC=F",  # Gold futures proxy, not spot XAUUSD.
+    "EUR/USD": "EURUSD=X",
+    "GBP/USD": "GBPUSD=X",
+    "USD/JPY": "JPY=X",
+    "USD/CHF": "CHF=X",
+    "AUD/USD": "AUDUSD=X",
+    "NZD/USD": "NZDUSD=X",
+    "USD/CAD": "CAD=X",
+    "EUR/GBP": "EURGBP=X",
+    "EUR/JPY": "EURJPY=X",
+    "GBP/JPY": "GBPJPY=X",
+    "XAU/USD (Gold Futures Proxy)": "GC=F",
+    "BTC/USD": "BTC-USD",
+    "ETH/USD": "ETH-USD",
+    "S&P 500": "^GSPC",
 }
 
-NEWS_FEEDS = [
-    "https://www.myfxbook.com/rss/latest-forex-news",
-]
+TIMEFRAMES = {
+    "15 Minutes": ("15m", "60d"),
+    "1 Hour": ("1h", "730d"),
+    "4 Hours": ("1h", "730d"),
+    "1 Day": ("1d", "5y"),
+}
 
-st.markdown(
-    """
-    <style>
-    .block-container {padding-top: 1.4rem; padding-bottom: 2rem;}
-    .main-title {font-size: 2rem; font-weight: 800; letter-spacing: .02em;}
-    .subtle {color: #8b949e; font-size: .9rem;}
-    div[data-testid="stMetric"] {
-        background: rgba(128,128,128,.08);
-        border: 1px solid rgba(128,128,128,.16);
-        padding: 12px;
-        border-radius: 12px;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+# ==========================================
+# DATA COLLECTION
+# ==========================================
 
-st.markdown('<div class="main-title">📈 LOPEZ FX AI PRO</div>', unsafe_allow_html=True)
-st.caption("Multi-strategy market analysis • SMC/ICT enhancement • H4 / H1 / M15 / M5")
-
-st.warning(
-    "Experimental analysis only — not financial advice and not a proven trading system. "
-    "Strategy scores are not win probabilities. Market data may be delayed or unavailable. "
-    "XAUUSD is represented by gold futures (GC=F), not spot gold. No trades are executed."
-)
-
-
-# ============================================================
-# SETTINGS
-# ============================================================
-
-st.sidebar.header("⚙️ Settings")
-broker = st.sidebar.selectbox(
-    "Broker account",
-    ["FBS Standard USD", "FXPesa Standard USD"],
-)
-auto_scan = st.sidebar.checkbox("Automatic scan every 5 minutes", value=True)
-if auto_scan and st_autorefresh is not None:
-    refresh_count = st_autorefresh(interval=300000, key="lopez_refresh")
-else:
-    refresh_count = -1
-    if auto_scan and st_autorefresh is None:
-        st.sidebar.info("Install streamlit-autorefresh to enable automatic refresh.")
-
-st.sidebar.divider()
-st.sidebar.write("H4 — Major direction")
-st.sidebar.write("H1 — Structure")
-st.sidebar.write("M15 — Main setup")
-st.sidebar.write("M5 — Entry timing")
-st.sidebar.caption("Scanning and refresh run only while this app is open.")
-st.sidebar.caption(f"Selected account: {broker}")
-
-
-# ============================================================
-# DATA + INDICATORS
-# ============================================================
-
-@st.cache_data(ttl=240, show_spinner=False)
-def get_data(ticker, interval, period):
+@st.cache_data(ttl=60, show_spinner=False)
+def get_data(symbol, interval, period):
     try:
-        frame = yf.download(
-            ticker,
-            interval=interval,
+        df = yf.download(
+            symbol,
             period=period,
-            progress=False,
+            interval=interval,
             auto_adjust=True,
-            threads=False,
+            progress=False,
+            threads=False
         )
-        if frame is None or frame.empty:
+
+        if df is None or df.empty:
             return pd.DataFrame()
 
-        if isinstance(frame.columns, pd.MultiIndex):
-            frame.columns = frame.columns.get_level_values(0)
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
 
-        needed = ["Open", "High", "Low", "Close"]
-        if not all(column in frame.columns for column in needed):
+        df.columns = [
+            str(col).lower().replace(" ", "_")
+            for col in df.columns
+        ]
+
+        required = ["open", "high", "low", "close"]
+
+        if not all(col in df.columns for col in required):
             return pd.DataFrame()
 
-        frame = frame[needed].copy()
-        for column in needed:
-            frame[column] = pd.to_numeric(frame[column], errors="coerce")
-        frame = frame.dropna()
-        frame = frame[~frame.index.duplicated(keep="last")]
-        return frame.sort_index()
+        df = df[~df.index.duplicated(keep="last")]
+        df = df.sort_index()
+
+        for col in required:
+            df[col] = pd.to_numeric(
+                df[col], errors="coerce"
+            )
+
+        df = df.dropna(subset=required)
+
+        if "volume" not in df.columns:
+            df["volume"] = 0
+
+        return df
+
     except Exception:
         return pd.DataFrame()
 
 
-def add_indicators(frame):
-    if frame is None or frame.empty or len(frame) < 55:
-        return pd.DataFrame()
+# ==========================================
+# TECHNICAL INDICATORS
+# ==========================================
 
-    d = frame.copy()
-    d["EMA20"] = d["Close"].ewm(span=20, adjust=False).mean()
-    d["EMA50"] = d["Close"].ewm(span=50, adjust=False).mean()
+def calculate_indicators(df):
+    df = df.copy()
 
-    delta = d["Close"].diff()
+    df["ema20"] = df["close"].ewm(
+        span=20, adjust=False
+    ).mean()
+
+    df["ema50"] = df["close"].ewm(
+        span=50, adjust=False
+    ).mean()
+
+    df["ema200"] = df["close"].ewm(
+        span=200, adjust=False
+    ).mean()
+
+    delta = df["close"].diff()
+
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1 / 14, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1 / 14, adjust=False).mean()
+
+    avg_gain = gain.ewm(
+        alpha=1 / 14,
+        min_periods=14,
+        adjust=False
+    ).mean()
+
+    avg_loss = loss.ewm(
+        alpha=1 / 14,
+        min_periods=14,
+        adjust=False
+    ).mean()
+
     rs = avg_gain / avg_loss.replace(0, np.nan)
-    d["RSI"] = 100 - (100 / (1 + rs))
 
-    previous_close = d["Close"].shift(1)
-    true_range = pd.concat(
+    df["rsi"] = 100 - (100 / (1 + rs))
+
+    prev_close = df["close"].shift(1)
+
+    tr = pd.concat(
         [
-            d["High"] - d["Low"],
-            (d["High"] - previous_close).abs(),
-            (d["Low"] - previous_close).abs(),
+            df["high"] - df["low"],
+            (df["high"] - prev_close).abs(),
+            (df["low"] - prev_close).abs(),
         ],
-        axis=1,
+        axis=1
     ).max(axis=1)
-    d["ATR"] = true_range.ewm(alpha=1 / 14, adjust=False).mean()
 
-    d["RESISTANCE"] = d["High"].rolling(20).max().shift(1)
-    d["SUPPORT"] = d["Low"].rolling(20).min().shift(1)
-    return d.replace([np.inf, -np.inf], np.nan).dropna()
+    df["atr"] = tr.ewm(
+        alpha=1 / 14,
+        min_periods=14,
+        adjust=False
+    ).mean()
+
+    df["avg_volume"] = df["volume"].rolling(20).mean()
+
+    return df
 
 
-@st.cache_data(ttl=240, show_spinner=False)
-def get_market_data(symbol):
-    ticker = MARKETS[symbol]
-    m5_raw = get_data(ticker, "5m", "5d")
-    m15_raw = get_data(ticker, "15m", "60d")
-    h1_raw = get_data(ticker, "1h", "730d")
-    daily = get_data(ticker, "1d", "2y")
+# ==========================================
+# MARKET STRUCTURE
+# ==========================================
 
-    if h1_raw.empty:
-        h4_raw = pd.DataFrame()
-    else:
-        h4_raw = h1_raw.resample("4h").agg(
-            {
-                "Open": "first",
-                "High": "max",
-                "Low": "min",
-                "Close": "last",
-            }
-        ).dropna()
+def analyze_structure(df, window=3):
+    df = df.copy()
 
-    return {
-        "M5": add_indicators(m5_raw),
-        "M15": add_indicators(m15_raw),
-        "H1": add_indicators(h1_raw),
-        "H4": add_indicators(h4_raw),
-        "D1": daily,
+    df["swing_high"] = False
+    df["swing_low"] = False
+
+    highs = df["high"].to_numpy()
+    lows = df["low"].to_numpy()
+
+    for i in range(window, len(df) - window):
+        if highs[i] == max(
+            highs[i - window:i + window + 1]
+        ):
+            df.iloc[
+                i, df.columns.get_loc("swing_high")
+            ] = True
+
+        if lows[i] == min(
+            lows[i - window:i + window + 1]
+        ):
+            df.iloc[
+                i, df.columns.get_loc("swing_low")
+            ] = True
+
+    # Only confirmed historical pivots are used.
+    confirmed_highs = df.loc[
+        df["swing_high"], "high"
+    ]
+
+    confirmed_lows = df.loc[
+        df["swing_low"], "low"
+    ]
+
+    last_high = (
+        float(confirmed_highs.iloc[-1])
+        if not confirmed_highs.empty else None
+    )
+
+    last_low = (
+        float(confirmed_lows.iloc[-1])
+        if not confirmed_lows.empty else None
+    )
+
+    close = float(df["close"].iloc[-1])
+
+    bos = "None"
+    choch = "None"
+
+    if last_high is not None and close > last_high:
+        bos = "Bullish BOS"
+
+    elif last_low is not None and close < last_low:
+        bos = "Bearish BOS"
+
+    if len(df) >= 10:
+        recent = df.tail(10)
+
+        old_trend = (
+            "Bullish"
+            if recent["ema20"].iloc[2]
+            > recent["ema50"].iloc[2]
+            else "Bearish"
+        )
+
+        new_trend = (
+            "Bullish"
+            if recent["ema20"].iloc[-1]
+            > recent["ema50"].iloc[-1]
+            else "Bearish"
+        )
+
+        if old_trend != new_trend:
+            choch = "Potential CHoCH: " + new_trend
+
+    return df, {
+        "last_swing_high": last_high,
+        "last_swing_low": last_low,
+        "bos": bos,
+        "choch": choch,
     }
 
 
-def trend_direction(frame):
-    if frame is None or frame.empty or len(frame) < 55:
-        return 0
-    last = frame.iloc[-1]
-    if last["EMA20"] > last["EMA50"] and last["Close"] > last["EMA20"]:
-        return 1
-    if last["EMA20"] < last["EMA50"] and last["Close"] < last["EMA20"]:
-        return -1
-    return 0
+# ==========================================
+# LIQUIDITY AND FAIR VALUE GAPS
+# ==========================================
+
+def find_fvgs(df):
+    gaps = []
+
+    if len(df) < 3:
+        return gaps
+
+    for i in range(2, len(df)):
+        candle = df.iloc[i]
+        two_back = df.iloc[i - 2]
+
+        if candle["low"] > two_back["high"]:
+            gaps.append({
+                "type": "Bullish FVG",
+                "low": float(two_back["high"]),
+                "high": float(candle["low"]),
+                "index": i,
+            })
+
+        elif candle["high"] < two_back["low"]:
+            gaps.append({
+                "type": "Bearish FVG",
+                "low": float(candle["high"]),
+                "high": float(two_back["low"]),
+                "index": i,
+            })
+
+    return gaps
 
 
-def safe_number(value):
-    try:
-        number = float(value)
-        return number if np.isfinite(number) else None
-    except (TypeError, ValueError):
+def find_order_blocks(df):
+    blocks = []
+
+    if len(df) < 10:
+        return blocks
+
+    start = max(1, len(df) - 80)
+
+    for i in range(start, len(df) - 1):
+        candle = df.iloc[i]
+        next_candle = df.iloc[i + 1]
+
+        if candle["close"] < candle["open"]:
+            if (
+                next_candle["close"] > candle["high"]
+                and next_candle["close"] > next_candle["open"]
+            ):
+                blocks.append({
+                    "type": "Potential Bullish Order Block",
+                    "low": float(candle["low"]),
+                    "high": float(candle["high"]),
+                    "index": i,
+                })
+
+        elif candle["close"] > candle["open"]:
+            if (
+                next_candle["close"] < candle["low"]
+                and next_candle["close"] < next_candle["open"]
+            ):
+                blocks.append({
+                    "type": "Potential Bearish Order Block",
+                    "low": float(candle["low"]),
+                    "high": float(candle["high"]),
+                    "index": i,
+                })
+
+    return blocks
+
+
+# ==========================================
+# SIGNAL ENGINE
+# ==========================================
+
+def analyze(df):
+    df = calculate_indicators(df)
+    df, structure = analyze_structure(df)
+
+    if len(df) < 50:
         return None
 
+    last = df.iloc[-1]
 
-# ============================================================
-# SMC / ICT — SUPPORTING EVIDENCE, NOT MANDATORY GATES
-# ============================================================
+    price = float(last["close"])
+    atr = float(last["atr"])
+    rsi = float(last["rsi"])
 
-def smc_analysis(frame):
-    result = {
-        "structure": "Unclear",
-        "bos": "None",
-        "choch": "None",
-        "sweep": "None",
-        "liquidity_high": None,
-        "liquidity_low": None,
-        "ob": None,
-        "fvg": None,
-        "displacement": "Not identified",
-        "zone": "Unclear",
-        "bull": 0.0,
-        "bear": 0.0,
-    }
+    if not np.isfinite(atr) or atr <= 0:
+        return None
 
-    if frame is None or frame.empty or len(frame) < 55:
-        return result
+    if not np.isfinite(rsi):
+        return None
 
-    last = frame.iloc[-1]
-    prior = frame.iloc[-21:-1]
-    previous_structure = frame.iloc[-41:-21]
-
-    old_high = float(prior["High"].max())
-    old_low = float(prior["Low"].min())
-    older_high = float(previous_structure["High"].max())
-    older_low = float(previous_structure["Low"].min())
-
-    result["liquidity_high"] = old_high
-    result["liquidity_low"] = old_low
-
-    # Break of a recent range is treated as a simple BOS candidate.
-    if last["Close"] > old_high:
-        result["structure"] = "Bullish"
-        result["bos"] = "Bullish BOS candidate"
-        result["bull"] += 0.7
-        if last["Close"] < older_high:
-            result["choch"] = "Possible bullish CHOCH"
-            result["bull"] += 0.2
-    elif last["Close"] < old_low:
-        result["structure"] = "Bearish"
-        result["bos"] = "Bearish BOS candidate"
-        result["bear"] += 0.7
-        if last["Close"] > older_low:
-            result["choch"] = "Possible bearish CHOCH"
-            result["bear"] += 0.2
-    elif last["EMA20"] > last["EMA50"]:
-        result["structure"] = "Bullish"
-    elif last["EMA20"] < last["EMA50"]:
-        result["structure"] = "Bearish"
-
-    # Liquidity sweeps are optional evidence; no sweep is required for a signal.
-    if last["Low"] < old_low and last["Close"] > old_low:
-        result["sweep"] = "Possible sell-side liquidity sweep"
-        result["bull"] += 0.5
-    elif last["High"] > old_high and last["Close"] < old_high:
-        result["sweep"] = "Possible buy-side liquidity sweep"
-        result["bear"] += 0.5
-
-    # Premium / discount based on the recent dealing range.
-    range_high = float(frame["High"].iloc[-50:].max())
-    range_low = float(frame["Low"].iloc[-50:].min())
-    midpoint = (range_high + range_low) / 2
-    if last["Close"] < midpoint:
-        result["zone"] = "Discount"
-    elif last["Close"] > midpoint:
-        result["zone"] = "Premium"
-    else:
-        result["zone"] = "Equilibrium"
-
-    # Displacement candidate: large body compared with recent ATR.
-    body = abs(float(last["Close"] - last["Open"]))
-    recent_atr = float(frame["ATR"].iloc[-20:].median())
-    if recent_atr > 0 and body >= recent_atr * 1.2:
-        if last["Close"] > last["Open"]:
-            result["displacement"] = "Bullish displacement candidate"
-            result["bull"] += 0.3
-        elif last["Close"] < last["Open"]:
-            result["displacement"] = "Bearish displacement candidate"
-            result["bear"] += 0.3
-
-    # Simplified opposing-candle order-block candidate.
-    recent = frame.iloc[-25:-1]
-    if result["structure"] == "Bullish":
-        opposing = recent[recent["Close"] < recent["Open"]]
-        if not opposing.empty:
-            candle = opposing.iloc[-1]
-            result["ob"] = (
-                float(candle["Low"]),
-                float(candle["High"]),
-                "Bullish OB candidate",
-            )
-            result["bull"] += 0.3
-    elif result["structure"] == "Bearish":
-        opposing = recent[recent["Close"] > recent["Open"]]
-        if not opposing.empty:
-            candle = opposing.iloc[-1]
-            result["ob"] = (
-                float(candle["Low"]),
-                float(candle["High"]),
-                "Bearish OB candidate",
-            )
-            result["bear"] += 0.3
-
-    # Three-candle FVG candidate.
-    for i in range(len(frame) - 1, max(2, len(frame) - 26), -1):
-        first = frame.iloc[i - 2]
-        third = frame.iloc[i]
-        if first["High"] < third["Low"]:
-            result["fvg"] = (
-                float(first["High"]),
-                float(third["Low"]),
-                "Bullish FVG candidate",
-            )
-            result["bull"] += 0.2
-            break
-        if first["Low"] > third["High"]:
-            result["fvg"] = (
-                float(third["High"]),
-                float(first["Low"]),
-                "Bearish FVG candidate",
-            )
-            result["bear"] += 0.2
-            break
-
-    return result
-
-
-# ============================================================
-# TARGET CONTEXT
-# ============================================================
-
-def assess_target(direction, entry, target, h1):
-    if h1 is None or h1.empty or target is None:
-        return "Not enough data to assess"
-
-    recent = h1.iloc[-100:]
-    if direction == "BUY":
-        levels = recent["High"]
-        levels = levels[(levels > entry) & (levels < target)]
-    else:
-        levels = recent["Low"]
-        levels = levels[(levels < entry) & (levels > target)]
-
-    if levels.empty:
-        return "No historical obstacle identified"
-
-    nearest = float(levels.min() if direction == "BUY" else levels.max())
-    distance = abs(nearest - entry)
-    required = abs(target - entry)
-
-    if required > 0 and distance < required * 0.5:
-        return f"Challenging — historical level near {nearest:.5f}"
-    return f"Possible — historical level near {nearest:.5f}"
-
-
-def analyse_market(symbol):
-    data = get_market_data(symbol)
-    for timeframe in ["M5", "M15", "H1", "H4"]:
-        if data[timeframe].empty:
-            return None
-
-    m5, m15, h1, h4 = data["M5"], data["M15"], data["H1"], data["H4"]
-    last = m15.iloc[-1]
-
-    entry = float(last["Close"])
-    atr = float(last["ATR"])
-    rsi = float(last["RSI"])
-    score = 0.0
+    buy_score = 0
+    sell_score = 0
     reasons = []
 
-    h4_score = trend_direction(h4)
-    h1_score = trend_direction(h1)
-    m15_score = trend_direction(m15)
+    # Trend
+    if last["ema20"] > last["ema50"]:
+        buy_score += 2
+        reasons.append("EMA trend is bullish")
 
-    for label, value, points in [
-        ("H4", h4_score, 1.0),
-        ("H1", h1_score, 1.0),
-        ("M15", m15_score, 1.0),
-    ]:
-        score += value * points
-        if value > 0:
-            reasons.append(f"{label} bullish trend")
-        elif value < 0:
-            reasons.append(f"{label} bearish trend")
+    elif last["ema20"] < last["ema50"]:
+        sell_score += 2
+        reasons.append("EMA trend is bearish")
 
-    if 52 <= rsi <= 70:
-        score += 0.7
+    # Longer-term trend
+    if last["close"] > last["ema200"]:
+        buy_score += 1
+        reasons.append("Price above EMA 200")
+
+    elif last["close"] < last["ema200"]:
+        sell_score += 1
+        reasons.append("Price below EMA 200")
+
+    # RSI momentum
+    if 50 < rsi < 70:
+        buy_score += 1
         reasons.append("Bullish RSI momentum")
-    elif 30 <= rsi <= 48:
-        score -= 0.7
+
+    elif 30 < rsi < 50:
+        sell_score += 1
         reasons.append("Bearish RSI momentum")
 
-    resistance = safe_number(last["RESISTANCE"])
-    support = safe_number(last["SUPPORT"])
+    # Market structure
+    if structure["bos"] == "Bullish BOS":
+        buy_score += 2
+        reasons.append("Bullish structure breakout")
 
-    if resistance is not None and entry > resistance:
-        score += 1.0
-        reasons.append("Resistance breakout")
-    elif support is not None and entry < support:
-        score -= 1.0
-        reasons.append("Support breakdown")
+    elif structure["bos"] == "Bearish BOS":
+        sell_score += 2
+        reasons.append("Bearish structure breakout")
 
-    if (
-        last["Close"] > last["EMA50"]
-        and last["Low"] <= last["EMA20"]
-        and last["Close"] > last["EMA20"]
-    ):
-        score += 0.7
-        reasons.append("Bullish trend pullback")
-    elif (
-        last["Close"] < last["EMA50"]
-        and last["High"] >= last["EMA20"]
-        and last["Close"] < last["EMA20"]
-    ):
-        score -= 0.7
-        reasons.append("Bearish trend pullback")
+    # Recent FVGs and order blocks
+    fvgs = find_fvgs(df)
+    blocks = find_order_blocks(df)
 
-    if support is not None and abs(entry - support) <= atr * 0.4:
-        score += 0.3
-        reasons.append("Near support")
-    if resistance is not None and abs(entry - resistance) <= atr * 0.4:
-        score -= 0.3
-        reasons.append("Near resistance")
+    for gap in fvgs[-10:]:
+        if gap["low"] <= price <= gap["high"]:
+            if gap["type"] == "Bullish FVG":
+                buy_score += 1
+                reasons.append("Price inside bullish FVG")
 
-    smc = smc_analysis(m15)
-    score += smc["bull"] - smc["bear"]
-    for key in ["bos", "choch", "sweep", "displacement"]:
-        if smc[key] != "None" and smc[key] != "Not identified":
-            reasons.append(smc[key])
+            else:
+                sell_score += 1
+                reasons.append("Price inside bearish FVG")
 
-    m5_score = trend_direction(m5)
-    m5_timing = "Bullish" if m5_score > 0 else "Bearish" if m5_score < 0 else "Mixed"
+    for block in blocks[-10:]:
+        if block["low"] <= price <= block["high"]:
+            if "Bullish" in block["type"]:
+                buy_score += 1
+                reasons.append("Price inside potential bullish OB")
 
-    if score >= 2.5:
-        bias, signal = "Bullish", "BUY"
-    elif score <= -2.5:
-        bias, signal = "Bearish", "SELL"
+            else:
+                sell_score += 1
+                reasons.append("Price inside potential bearish OB")
+
+    if buy_score >= 4 and buy_score >= sell_score + 2:
+        signal = "BUY"
+
+    elif sell_score >= 4 and sell_score >= buy_score + 2:
+        signal = "SELL"
+
     else:
-        bias, signal = "Neutral", "WAIT"
+        signal = "WAIT"
 
-    warnings = []
-    if signal == "BUY" and m5_score < 0:
-        warnings.append("M5 timing currently opposes BUY.")
-    if signal == "SELL" and m5_score > 0:
-        warnings.append("M5 timing currently opposes SELL.")
-    if h4_score and h1_score and h4_score != h1_score:
-        warnings.append("H4 and H1 directions disagree.")
-    if atr <= 0:
-        warnings.append("ATR is unavailable or invalid.")
-
-    stop = risk = tp1 = tp2 = tp3 = None
+    # Illustrative volatility-based levels
     if signal == "BUY":
-        swing_low = float(m15["Low"].iloc[-20:].min())
-        stop = min(swing_low, entry - atr * 1.2)
-        risk = entry - stop
-        if risk <= 0:
-            signal, bias = "WAIT", "Neutral"
-            stop = risk = None
-        else:
-            tp1, tp2, tp3 = entry + risk * 2, entry + risk * 3, entry + risk * 4
-    elif signal == "SELL":
-        swing_high = float(m15["High"].iloc[-20:].max())
-        stop = max(swing_high, entry + atr * 1.2)
-        risk = stop - entry
-        if risk <= 0:
-            signal, bias = "WAIT", "Neutral"
-            stop = risk = None
-        else:
-            tp1, tp2, tp3 = entry - risk * 2, entry - risk * 3, entry - risk * 4
+        entry = price
+        stop_loss = price - (1.5 * atr)
+        take_profit = price + (3.0 * atr)
 
-    target_status = {}
-    if signal in ["BUY", "SELL"]:
-        target_status = {
-            "TP1": assess_target(signal, entry, tp1, h1),
-            "TP2": assess_target(signal, entry, tp2, h1),
-            "TP3": assess_target(signal, entry, tp3, h1),
-        }
-
-    # Nearby historical liquidity objective, not a forecast.
-    objective = None
-    if signal == "BUY":
-        highs = h1["High"].iloc[-100:]
-        candidates = highs[highs > entry]
-        objective = float(candidates.min()) if not candidates.empty else None
     elif signal == "SELL":
-        lows = h1["Low"].iloc[-100:]
-        candidates = lows[lows < entry]
-        objective = float(candidates.max()) if not candidates.empty else None
+        entry = price
+        stop_loss = price + (1.5 * atr)
+        take_profit = price - (3.0 * atr)
+
+    else:
+        entry = price
+        stop_loss = np.nan
+        take_profit = np.nan
+
+    total = buy_score + sell_score
+
+    confidence = (
+        round(100 * max(buy_score, sell_score) / total)
+        if total > 0 else 0
+    )
+
+    confidence = min(confidence, 95)
 
     return {
-        "market": symbol,
-        "signal": signal,
-        "bias": bias,
-        "score": round(float(score), 2),
-        "entry": entry,
-        "sl": stop,
-        "risk_distance": risk,
-        "tp1": tp1,
-        "tp2": tp2,
-        "tp3": tp3,
-        "rsi": rsi,
+        "df": df,
+        "price": price,
         "atr": atr,
-        "m5_timing": m5_timing,
+        "rsi": rsi,
+        "signal": signal,
+        "buy_score": buy_score,
+        "sell_score": sell_score,
+        "confidence": confidence,
+        "entry": entry,
+        "sl": stop_loss,
+        "tp": take_profit,
         "reasons": reasons,
-        "warnings": warnings,
-        "structure": smc["structure"],
-        "bos": smc["bos"],
-        "choch": smc["choch"],
-        "sweep": smc["sweep"],
-        "liquidity_high": smc["liquidity_high"],
-        "liquidity_low": smc["liquidity_low"],
-        "ob": smc["ob"],
-        "fvg": smc["fvg"],
-        "displacement": smc["displacement"],
-        "zone": smc["zone"],
-        "objective": objective,
-        "target_status": target_status,
-        "data": data,
+        "structure": structure,
+        "fvgs": fvgs,
+        "blocks": blocks,
     }
 
 
-# ============================================================
-# NEWS
-# ============================================================
+# ==========================================
+# SIDEBAR
+# ==========================================
 
-@st.cache_data(ttl=600, show_spinner=False)
-def get_news():
-    articles = []
-    for url in NEWS_FEEDS:
-        try:
-            feed = feedparser.parse(url)
-            for item in feed.entries[:20]:
-                articles.append(
-                    {
-                        "title": item.get("title", "No title"),
-                        "published": item.get("published", "Date unavailable"),
-                        "link": item.get("link", ""),
-                    }
-                )
-        except Exception:
-            continue
-    return articles[:20]
+st.sidebar.header("⚙️ Terminal Settings")
 
-
-# ============================================================
-# DAILY HISTORY
-# ============================================================
-
-def save_history(results):
-    filename = "lopez_daily_history.csv"
-    now = datetime.now(TZ)
-    rows = [
-        {
-            "Date": now.strftime("%Y-%m-%d"),
-            "Time": now.strftime("%H:%M:%S"),
-            "Market": item["market"],
-            "Bias": item["bias"],
-            "Signal": item["signal"],
-            "Score": item["score"],
-            "Entry": item["entry"],
-        }
-        for item in results
-    ]
-    if not rows:
-        return
-    new = pd.DataFrame(rows)
-    try:
-        old = pd.read_csv(filename)
-    except (FileNotFoundError, pd.errors.EmptyDataError):
-        old = pd.DataFrame()
-    combined = pd.concat([old, new], ignore_index=True)
-    # Keep the latest observation for each market per calendar day, matching
-    # the original daily-summary behavior.
-    combined = combined.drop_duplicates(subset=["Date", "Market"], keep="last")
-    combined.to_csv(filename, index=False)
-
-
-# ============================================================
-# SCANNER + SESSION STATE
-# ============================================================
-
-def run_full_scan():
-    results = []
-    progress = st.progress(0)
-    status = st.empty()
-    for index, symbol in enumerate(MARKETS):
-        status.write(f"Analysing {symbol}...")
-        try:
-            result = analyse_market(symbol)
-            if result is not None:
-                results.append(result)
-        except Exception as exc:
-            st.warning(f"{symbol}: analysis could not be completed ({exc}).")
-        progress.progress((index + 1) / len(MARKETS))
-    progress.empty()
-    status.empty()
-    save_history(results)
-    return results
-
-
-if "results" not in st.session_state:
-    st.session_state.results = []
-if "last_scan_refresh" not in st.session_state:
-    st.session_state.last_scan_refresh = None
-
-manual_scan = st.button("🔎 SCAN ALL 14 MARKETS", use_container_width=True)
-should_scan = manual_scan
-if auto_scan and refresh_count != st.session_state.last_scan_refresh:
-    should_scan = True
-
-if should_scan:
-    with st.spinner("LOPEZ FX AI PRO is analysing the markets..."):
-        st.session_state.results = run_full_scan()
-        st.session_state.last_scan_refresh = refresh_count
-    st.success("Market scan completed.")
-
-results = st.session_state.results
-
-
-# ============================================================
-# MAIN TABS
-# ============================================================
-
-tab1, tab2, tab3, tab4 = st.tabs(
-    ["💬 AI CHAT", "📊 TRADING TERMINAL", "📰 NEWS CENTRE", "📅 DAILY HISTORY"]
+market = st.sidebar.selectbox(
+    "Select Market",
+    list(MARKETS.keys())
 )
 
+timeframe = st.sidebar.selectbox(
+    "Timeframe",
+    list(TIMEFRAMES.keys())
+)
 
-# ============================================================
-# CHAT — RULE-BASED EDUCATIONAL HELPER
-# ============================================================
+risk_percent = st.sidebar.slider(
+    "Illustrative risk per trade (%)",
+    min_value=0.25,
+    max_value=2.0,
+    value=1.0,
+    step=0.25
+)
 
-with tab1:
-    st.subheader("Chat with LOPEZ FX AI")
-    st.caption("Educational rule-based helper; it is not a connected language model.")
-    question = st.text_input("Ask about forex, SMC/ICT or risk management", key="chat_question")
-    if st.button("Ask LOPEZ", key="ask_lopez"):
-        q = question.lower().strip()
-        if not q:
-            st.info("Type a question first.")
-        elif "liquidity" in q:
-            st.write(
-                "Potential liquidity areas include equal highs, equal lows, "
-                "recent swing highs/lows and previous session highs/lows. "
-                "They are possible areas of interest, not guaranteed price targets."
-            )
-        elif "order block" in q or q == "ob":
-            st.write(
-                "An order-block candidate is often the last opposing candle "
-                "before a strong move. This app uses simplified candle rules; "
-                "the zone needs independent confirmation."
-            )
-        elif "fvg" in q or "fair value gap" in q:
-            st.write(
-                "A Fair Value Gap is commonly described as a three-candle "
-                "imbalance. Price may revisit it, but a revisit is not guaranteed."
-            )
-        elif "choch" in q:
-            st.write(
-                "CHOCH means a possible change in the prior market structure. "
-                "This app labels only a simplified candidate, not a confirmed institutional signal."
-            )
-        elif "risk" in q or "lot" in q or "position size" in q:
-            st.write(
-                "Position size depends on account equity, chosen risk amount, "
-                "stop distance and the broker's verified contract/tick specifications. "
-                "This version does not calculate broker-accurate lot sizes."
-            )
-        elif "score" in q or "confidence" in q:
-            st.write(
-                "The strategy score measures the direction and amount of rule-based "
-                "evidence. It is not a win probability or a guarantee."
-            )
-        else:
-            st.write(
-                "I can explain RSI, EMA, support/resistance, trend pullbacks, "
-                "breakouts, liquidity, BOS/CHOCH, order blocks, FVGs and risk concepts. "
-                "This chat is rule-based, not a connected AI model."
-            )
+account_balance = st.sidebar.number_input(
+    "Account balance",
+    min_value=0.0,
+    value=1000.0,
+    step=100.0
+)
 
+if st.sidebar.button("🔄 Refresh Market Data"):
+    st.cache_data.clear()
 
-# ============================================================
-# TRADING TERMINAL — MARKET SELECTOR IS ON THE MAIN SCREEN
-# ============================================================
+# ==========================================
+# RUN ANALYSIS
+# ==========================================
 
-with tab2:
-    st.subheader("Professional Trading Terminal")
-    selected_market = st.selectbox(
-        "📊 Select market",
-        list(MARKETS.keys()),
-        key="terminal_market_selector",
+interval, period = TIMEFRAMES[timeframe]
+
+with st.spinner("Downloading and analyzing market data..."):
+    data = get_data(
+        MARKETS[market],
+        interval,
+        period
     )
 
-    if results:
-        selected = next((r for r in results if r["market"] == selected_market), None)
+if data.empty:
+    st.error(
+        "No market data returned. Check your connection, "
+        "ticker availability, and Yahoo Finance limits."
+    )
+    st.stop()
 
-        if selected is None:
-            st.warning(
-                f"No completed scan result for {selected_market}. "
-                "Run the 14-market scan again."
-            )
-        else:
-            if selected["signal"] == "BUY":
-                st.success("🟢 BUY — rule-based bullish setup")
-            elif selected["signal"] == "SELL":
-                st.error("🔴 SELL — rule-based bearish setup")
-            else:
-                st.warning("🟡 WAIT — no sufficiently strong directional setup")
+if timeframe == "4 Hours":
+    data = data.resample("4h").agg({
+        "open": "first",
+        "high": "max",
+        "low": "min",
+        "close": "last",
+        "volume": "sum",
+    }).dropna(subset=["open", "high", "low", "close"])
 
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Market bias", selected["bias"])
-            c2.metric("Strategy score", selected["score"])
-            c3.metric("RSI", f'{selected["rsi"]:.1f}')
-            c4.metric("M5 timing", selected["m5_timing"])
+result = analyze(data)
 
-            st.caption(
-                f"Latest analysed M15 close: {selected['entry']:.5f} | "
-                f"ATR: {selected['atr']:.5f}"
-            )
+if result is None:
+    st.error("Not enough valid data to analyze this market.")
+    st.stop()
 
-            left, right = st.columns(2)
-            with left:
-                st.markdown("**Market structure**")
-                st.write(f"Structure: {selected['structure']}")
-                st.write(f"BOS: {selected['bos']}")
-                st.write(f"CHOCH: {selected['choch']}")
-                st.write(f"Premium / Discount: {selected['zone']}")
-            with right:
-                st.markdown("**Liquidity and imbalance**")
-                high = selected["liquidity_high"]
-                low = selected["liquidity_low"]
-                st.write(f"Buy-side liquidity reference: {high:.5f}" if high is not None else "Buy-side liquidity: unavailable")
-                st.write(f"Sell-side liquidity reference: {low:.5f}" if low is not None else "Sell-side liquidity: unavailable")
-                st.write(f"Sweep: {selected['sweep']}")
-                st.write(f"Displacement: {selected['displacement']}")
+df = result["df"]
 
-            if selected["objective"] is not None:
-                st.info(
-                    f"Potential historical objective: {selected['objective']:.5f}. "
-                    "This is a nearby historical level, not a prediction."
-                )
-            else:
-                st.info("No clear nearby historical objective identified.")
+# ==========================================
+# DATA FRESHNESS
+# ==========================================
 
-            if selected["ob"]:
-                low_ob, high_ob, label_ob = selected["ob"]
-                st.write(f"**Order block candidate:** {label_ob} ({low_ob:.5f} – {high_ob:.5f})")
-            else:
-                st.write("**Order block candidate:** Not identified")
+latest_time = pd.Timestamp(df.index[-1])
 
-            if selected["fvg"]:
-                low_fvg, high_fvg, label_fvg = selected["fvg"]
-                st.write(f"**FVG candidate:** {label_fvg} ({low_fvg:.5f} – {high_fvg:.5f})")
-            else:
-                st.write("**FVG candidate:** Not identified")
+if latest_time.tzinfo is None:
+    latest_time = latest_time.tz_localize("UTC")
+else:
+    latest_time = latest_time.tz_convert("UTC")
 
-            st.divider()
-            if selected["signal"] in ["BUY", "SELL"] and selected["sl"] is not None:
-                st.subheader("Trade plan — theoretical levels")
-                p1, p2, p3 = st.columns(3)
-                p1.metric("Entry", f'{selected["entry"]:.5f}')
-                p2.metric("Stop loss", f'{selected["sl"]:.5f}')
-                p3.metric("Risk distance", f'{selected["risk_distance"]:.5f}')
+now = pd.Timestamp.now(tz="UTC")
 
-                t1, t2, t3 = st.columns(3)
-                t1.metric("TP1 — 1:2", f'{selected["tp1"]:.5f}')
-                t2.metric("TP2 — 1:3", f'{selected["tp2"]:.5f}')
-                t3.metric("TP3 — 1:4", f'{selected["tp3"]:.5f}')
+age_minutes = max(
+    0,
+    (now - latest_time).total_seconds() / 60
+)
 
-                st.markdown("**Historical target obstacles**")
-                for key in ["TP1", "TP2", "TP3"]:
-                    st.write(f"{key}: {selected['target_status'].get(key, 'Not assessed')}")
-                st.caption(
-                    "Targets are arithmetic risk/reward levels. The app does not know "
-                    "whether price will reach them. Check spread, slippage and news risk."
-                )
-            else:
-                st.info(
-                    "No trade plan is shown because the combined strategy score "
-                    "does not currently meet the signal threshold."
-                )
+st.caption(
+    f"Last candle: {latest_time.strftime('%Y-%m-%d %H:%M UTC')} "
+    f"| Candle age: {age_minutes:.0f} minutes "
+    "| Data provider: Yahoo Finance"
+)
 
-            if selected["warnings"]:
-                st.subheader("Warnings")
-                for warning in selected["warnings"]:
-                    st.warning(warning)
-
-            st.subheader("Why this analysis?")
-            if selected["reasons"]:
-                for reason in selected["reasons"]:
-                    st.write(f"• {reason}")
-            else:
-                st.write("No strong strategy evidence identified.")
-
-            st.subheader("M15 price chart")
-            st.line_chart(selected["data"]["M15"]["Close"])
-
-    else:
-        st.info("Press SCAN ALL 14 MARKETS above to load individual market analysis.")
-
-    st.divider()
-    st.subheader("All 14 Markets")
-    if results:
-        table = [
-            {
-                "Market": r["market"],
-                "Bias": r["bias"],
-                "Signal": r["signal"],
-                "Score": r["score"],
-                "RSI": round(r["rsi"], 1),
-                "M5 timing": r["m5_timing"],
-                "Entry": round(r["entry"], 5),
-            }
-            for r in results
-        ]
-        st.dataframe(pd.DataFrame(table), use_container_width=True, hide_index=True)
-    else:
-        st.caption("The scanner table will appear after a successful scan.")
-
-
-# ============================================================
-# NEWS CENTRE
-# ============================================================
-
-with tab3:
-    st.subheader("Economic News Centre")
-    news = get_news()
-    if news:
-        st.write(f"{len(news)} articles available")
-        for item in news:
-            st.markdown(f"**{item['title']}**")
-            st.caption(item["published"])
-            if item["link"]:
-                st.markdown(f"[Read article]({item['link']})")
-            st.divider()
-    else:
-        st.warning("News feed unavailable. Try refreshing later.")
-    st.caption("Headlines are supplied by an RSS feed; this is not a full economic calendar or impact forecast.")
-
-
-# ============================================================
-# DAILY HISTORY
-# ============================================================
-
-with tab4:
-    st.subheader("Daily Market History")
-    try:
-        history = pd.read_csv("lopez_daily_history.csv")
-        if history.empty:
-            st.info("No daily history available yet.")
-        else:
-            st.dataframe(history, use_container_width=True, hide_index=True)
-            st.download_button(
-                "⬇️ Download history",
-                history.to_csv(index=False),
-                file_name="lopez_daily_history.csv",
-                mime="text/csv",
-            )
-    except (FileNotFoundError, pd.errors.EmptyDataError):
-        st.info("No daily history available yet.")
-    st.caption(
-        "The CSV is stored in the app's local environment. Streamlit Cloud "
-        "may reset local files during restarts or redeployments."
+if age_minutes > 180:
+    st.warning(
+        "Market data may be stale. Verify prices with your broker."
     )
 
+# ==========================================
+# DASHBOARD METRICS
+# ==========================================
 
-# ============================================================
-# FOOTER
-# ============================================================
+c1, c2, c3, c4 = st.columns(4)
+
+c1.metric("Market", market)
+c2.metric("Current Price", f"{result['price']:.5f}")
+c3.metric("AI Signal", result["signal"])
+c4.metric("Setup Score", f"{result['confidence']}%")
+
+st.progress(result["confidence"] / 100)
+
+st.caption(
+    "Setup score measures agreement among selected indicators. "
+    "It is NOT a statistically calibrated probability of profit."
+)
+
+# ==========================================
+# TRADE PLAN
+# ==========================================
+
+st.subheader("🎯 Trade Setup")
+
+a, b, c = st.columns(3)
+
+a.metric(
+    "Entry Reference",
+    f"{result['entry']:.5f}"
+)
+
+if result["signal"] != "WAIT":
+    b.metric("Stop Loss", f"{result['sl']:.5f}")
+    c.metric("Take Profit", f"{result['tp']:.5f}")
+
+    risk_distance = abs(result["entry"] - result["sl"])
+
+    if risk_distance > 0:
+        reward_distance = abs(
+            result["tp"] - result["entry"]
+        )
+
+        rr = reward_distance / risk_distance
+
+        st.write(f"**Planned reward-to-risk:** 1:{rr:.2f}")
+
+        risk_cash = account_balance * risk_percent / 100
+
+        st.write(
+            f"**Illustrative risk budget:** {risk_cash:.2f} "
+            "account-currency units"
+        )
+
+        st.caption(
+            "Position size depends on the instrument, contract size, "
+            "pip value, account currency, and broker specifications. "
+            "This script does not calculate executable lot sizes."
+        )
+else:
+    st.info(
+        "No sufficiently aligned setup. Wait for more confirmation."
+    )
+
+# ==========================================
+# ANALYSIS REASONS
+# ==========================================
+
+st.subheader("🧠 AI Analysis")
+
+if result["reasons"]:
+    for reason in dict.fromkeys(result["reasons"]):
+        st.write(f"• {reason}")
+else:
+    st.write("No strong indicator confirmation.")
+
+structure = result["structure"]
+
+st.write(f"**Market Structure:** {structure['bos']}")
+st.write(f"**Potential CHoCH:** {structure['choch']}")
+
+if structure["last_swing_high"] is not None:
+    st.write(
+        f"**Last swing high:** "
+        f"{structure['last_swing_high']:.5f}"
+    )
+
+if structure["last_swing_low"] is not None:
+    st.write(
+        f"**Last swing low:** "
+        f"{structure['last_swing_low']:.5f}"
+    )
+
+# ==========================================
+# INTERACTIVE PRICE CHART
+# ==========================================
+
+st.subheader("📊 Interactive Trading Chart")
+
+chart_df = df.tail(200)
+
+fig = go.Figure()
+
+fig.add_trace(go.Candlestick(
+    x=chart_df.index,
+    open=chart_df["open"],
+    high=chart_df["high"],
+    low=chart_df["low"],
+    close=chart_df["close"],
+    name="Candles"
+))
+
+fig.add_trace(go.Scatter(
+    x=chart_df.index,
+    y=chart_df["ema20"],
+    name="EMA 20",
+    line=dict(width=1.5)
+))
+
+fig.add_trace(go.Scatter(
+    x=chart_df.index,
+    y=chart_df["ema50"],
+    name="EMA 50",
+    line=dict(width=1.5)
+))
+
+fig.add_trace(go.Scatter(
+    x=chart_df.index,
+    y=chart_df["ema200"],
+    name="EMA 200",
+    line=dict(width=1)
+))
+
+if result["signal"] != "WAIT":
+    fig.add_hline(
+        y=result["entry"],
+        annotation_text="Entry reference"
+    )
+
+    fig.add_hline(
+        y=result["sl"],
+        annotation_text="Stop loss"
+    )
+
+    fig.add_hline(
+        y=result["tp"],
+        annotation_text="Take profit"
+    )
+
+fig.update_layout(
+    height=650,
+    xaxis_rangeslider_visible=False,
+    template="plotly_dark",
+    legend=dict(orientation="h"),
+    margin=dict(l=10, r=10, t=30, b=10)
+)
+
+st.plotly_chart(fig, use_container_width=True)
+
+# ==========================================
+# FAIR VALUE GAP TABLE
+# ==========================================
+
+st.subheader("🟦 Fair Value Gaps")
+
+if result["fvgs"]:
+    fvg_df = pd.DataFrame(result["fvgs"][-15:])
+
+    fvg_df["low"] = fvg_df["low"].round(5)
+    fvg_df["high"] = fvg_df["high"].round(5)
+
+    st.dataframe(
+        fvg_df[["type", "low", "high"]],
+        use_container_width=True,
+        hide_index=True
+    )
+else:
+    st.info("No fair value gaps identified.")
+
+# ==========================================
+# ORDER BLOCK TABLE
+# ==========================================
+
+st.subheader("🟨 Potential Order Blocks")
+
+if result["blocks"]:
+    ob_df = pd.DataFrame(result["blocks"][-15:])
+
+    ob_df["low"] = ob_df["low"].round(5)
+    ob_df["high"] = ob_df["high"].round(5)
+
+    st.dataframe(
+        ob_df[["type", "low", "high"]],
+        use_container_width=True,
+        hide_index=True
+    )
+else:
+    st.info("No potential order blocks identified.")
+
+# ==========================================
+# RSI PANEL
+# ==========================================
+
+st.subheader("📉 RSI Momentum")
+
+rsi_fig = go.Figure()
+
+rsi_fig.add_trace(go.Scatter(
+    x=chart_df.index,
+    y=chart_df["rsi"],
+    name="RSI",
+    line=dict(width=2)
+))
+
+rsi_fig.add_hline(y=70, line_dash="dash")
+rsi_fig.add_hline(y=50, line_dash="dot")
+rsi_fig.add_hline(y=30, line_dash="dash")
+
+rsi_fig.update_layout(
+    height=280,
+    yaxis=dict(range=[0, 100]),
+    template="plotly_dark",
+    xaxis_rangeslider_visible=False
+)
+
+st.plotly_chart(rsi_fig, use_container_width=True)
+
+# ==========================================
+# DATA TABLE
+# ==========================================
+
+with st.expander("View Recent Market Data"):
+    st.dataframe(
+        df.tail(50).sort_index(ascending=False),
+        use_container_width=True
+    )
+
+# ==========================================
+# DISCLAIMER
+# ==========================================
 
 st.divider()
+
 st.caption(
-    f"LOPEZ FX AI PRO | {broker} | Kenya time: "
-    f"{datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S')}"
+    "LOPEZ FX AI is an experimental market-analysis tool. "
+    "Signals are heuristic, not validated trading probabilities. "
+    "Yahoo Finance data can be delayed, incomplete, or different "
+    "from broker prices. SMC zones are approximate and require "
+    "testing. No orders are placed by this application. "
+    "Backtest and paper-trade before considering live use."
 )
+
 st.caption(
-    "Experimental analysis only. Strategy scores are not win probabilities. "
-    "No automatic trade execution. Verify every level independently."
+    "Last analysis generated: "
+    + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 )
+
