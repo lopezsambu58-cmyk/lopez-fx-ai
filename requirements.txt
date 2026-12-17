@@ -5,3 +5,4 @@ pandas
 numpy
 feedparser 
 plotly
+requests>=2.31.0
