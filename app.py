@@ -114,6 +114,7 @@ else:
     st.markdown("**Things to check:**\n\n" + "\n".join("- " + h for h in hints))
     st.caption("The screens below will not work until this is fixed.")
 st.caption("Educational only, not financial advice. Signals are simple rules and unproven: test on demo.")
+st.caption("Engine version: " + str(getattr(fx, "VERSION", "OLD (upload the newest forex_ai.py)")))
 
 tab_chat, tab_scan, tab_signal, tab_results = st.tabs(["💬 Chat", "🔍 Scan market", "🎯 One market", "📊 Results"])
 
