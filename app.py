@@ -18,12 +18,16 @@ KEYS = ("ANTHROPIC_API_KEY", "OANDA_API_KEY", "OANDA_ACCOUNT_ID")
 
 def secret(name):
     """Read a value from Streamlit Secrets, falling back to environment variables."""
+    value = None
     try:
         if name in st.secrets:
-            return str(st.secrets[name])
+            value = str(st.secrets[name])
     except Exception:
         pass
-    return os.environ.get(name)
+    if value is None:
+        value = os.environ.get(name)
+    # Remove stray spaces or quote marks that sneak in when pasting.
+    return value.strip().strip('"').strip("'").strip() if value else value
 
 
 # Make the keys visible to the engine before it is imported.
@@ -96,11 +100,19 @@ def connection_status():
 
 
 ok, msg = connection_status()
-if not ok:
+if ok:
+    st.caption(f"✅ {msg}")
+else:
     st.error("Could not connect to OANDA: " + msg)
-    st.caption("Check OANDA_API_KEY and OANDA_ACCOUNT_ID. Use your DEMO (practice) details.")
-    st.stop()
-st.caption(f"✅ {msg}")
+    acct = os.environ.get("OANDA_ACCOUNT_ID", "")
+    hints = [
+        "Use your **demo (fxTrade Practice)** details. Demo account IDs start with `101-`"
+        + (f" (yours starts with `{acct[:4]}`)." if acct and not acct.startswith("101-") else "."),
+        "Create the token while logged in to the **demo** account: My Account > Manage API Access.",
+        "Paste only the token itself into Secrets, with no spaces. Then reboot the app.",
+    ]
+    st.markdown("**Things to check:**\n\n" + "\n".join("- " + h for h in hints))
+    st.caption("The screens below will not work until this is fixed.")
 st.caption("Educational only, not financial advice. Signals are simple rules and unproven: test on demo.")
 
 tab_chat, tab_scan, tab_signal, tab_results = st.tabs(["💬 Chat", "🔍 Scan market", "🎯 One market", "📊 Results"])
