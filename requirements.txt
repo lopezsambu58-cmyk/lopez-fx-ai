@@ -1,8 +1,2 @@
-streamlit
-streamlit-autorefresh
-yfinance
-pandas
-numpy
-feedparser 
-plotly
 requests>=2.31.0
+streamlit>=1.30.0
