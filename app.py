@@ -1,820 +1,730 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-import yfinance as yf
-import plotly.graph_objects as go
+"""
+Forex AI Assistant (terminal version) with LIVE data from an OANDA demo account.
 
+What it does:
+  - live bid/ask prices
+  - candles with indicators (SMA20, SMA50, RSI14, ATR14)
+  - this week's economic calendar
+  - RULE-BASED trade signals (BUY / SELL / NO TRADE) for the whole market:
+    28 forex pairs, gold, silver, major indices and crypto (whatever your demo account offers)
+  - Claude explains the signals and checks for news risk
+  - every signal is logged to signals_log.csv so you can see how they did
+
+It does NOT place trades. It only reads data (safe for a demo test).
+
+Commands (anything else is normal chat):
+  scan H1          scan the whole market on the H1 chart and rank the signals
+  signal EURUSD H4 signal for one instrument
+  results          check how logged signals turned out (win / loss / still open)
+  help             show commands
+  quit             exit
+
+Setup:
+  pip install requests
+  Set three environment variables: ANTHROPIC_API_KEY, OANDA_API_KEY, OANDA_ACCOUNT_ID
+Run:
+  python forex_ai.py
+"""
+
+import csv
+import json
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
-# ==========================================
-# LOPEZ FX AI
-# Combined Forex Analysis Terminal
-# ==========================================
-
-st.set_page_config(
-    page_title="LOPEZ FX AI",
-    page_icon="📈",
-    layout="wide"
-)
-
-st.title("📈 LOPEZ FX AI")
-st.caption(
-    "AI-assisted market analysis | SMC | "
-    "Market Structure | Liquidity | Risk Management"
-)
-
-# ==========================================
-# MARKET SETTINGS
-# ==========================================
-
-MARKETS = {
-    "EUR/USD": "EURUSD=X",
-    "GBP/USD": "GBPUSD=X",
-    "USD/JPY": "JPY=X",
-    "USD/CHF": "CHF=X",
-    "AUD/USD": "AUDUSD=X",
-    "NZD/USD": "NZDUSD=X",
-    "USD/CAD": "CAD=X",
-    "EUR/GBP": "EURGBP=X",
-    "EUR/JPY": "EURJPY=X",
-    "GBP/JPY": "GBPJPY=X",
-    "XAU/USD (Gold Futures Proxy)": "GC=F",
-    "BTC/USD": "BTC-USD",
-    "ETH/USD": "ETH-USD",
-    "S&P 500": "^GSPC",
-}
-
-TIMEFRAMES = {
-    "15 Minutes": ("15m", "60d"),
-    "1 Hour": ("1h", "730d"),
-    "4 Hours": ("1h", "730d"),
-    "1 Day": ("1d", "5y"),
-}
-
-# ==========================================
-# DATA COLLECTION
-# ==========================================
-
-@st.cache_data(ttl=60, show_spinner=False)
-def get_data(symbol, interval, period):
-    try:
-        df = yf.download(
-            symbol,
-            period=period,
-            interval=interval,
-            auto_adjust=True,
-            progress=False,
-            threads=False
-        )
-
-        if df is None or df.empty:
-            return pd.DataFrame()
-
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-
-        df.columns = [
-            str(col).lower().replace(" ", "_")
-            for col in df.columns
-        ]
-
-        required = ["open", "high", "low", "close"]
-
-        if not all(col in df.columns for col in required):
-            return pd.DataFrame()
-
-        df = df[~df.index.duplicated(keep="last")]
-        df = df.sort_index()
-
-        for col in required:
-            df[col] = pd.to_numeric(
-                df[col], errors="coerce"
-            )
-
-        df = df.dropna(subset=required)
-
-        if "volume" not in df.columns:
-            df["volume"] = 0
-
-        return df
-
-    except Exception:
-        return pd.DataFrame()
-
-
-# ==========================================
-# TECHNICAL INDICATORS
-# ==========================================
-
-def calculate_indicators(df):
-    df = df.copy()
-
-    df["ema20"] = df["close"].ewm(
-        span=20, adjust=False
-    ).mean()
-
-    df["ema50"] = df["close"].ewm(
-        span=50, adjust=False
-    ).mean()
-
-    df["ema200"] = df["close"].ewm(
-        span=200, adjust=False
-    ).mean()
-
-    delta = df["close"].diff()
-
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-
-    avg_gain = gain.ewm(
-        alpha=1 / 14,
-        min_periods=14,
-        adjust=False
-    ).mean()
-
-    avg_loss = loss.ewm(
-        alpha=1 / 14,
-        min_periods=14,
-        adjust=False
-    ).mean()
-
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-
-    df["rsi"] = 100 - (100 / (1 + rs))
-
-    prev_close = df["close"].shift(1)
-
-    tr = pd.concat(
-        [
-            df["high"] - df["low"],
-            (df["high"] - prev_close).abs(),
-            (df["low"] - prev_close).abs(),
-        ],
-        axis=1
-    ).max(axis=1)
-
-    df["atr"] = tr.ewm(
-        alpha=1 / 14,
-        min_periods=14,
-        adjust=False
-    ).mean()
-
-    df["avg_volume"] = df["volume"].rolling(20).mean()
-
-    return df
-
-
-# ==========================================
-# MARKET STRUCTURE
-# ==========================================
-
-def analyze_structure(df, window=3):
-    df = df.copy()
-
-    df["swing_high"] = False
-    df["swing_low"] = False
-
-    highs = df["high"].to_numpy()
-    lows = df["low"].to_numpy()
-
-    for i in range(window, len(df) - window):
-        if highs[i] == max(
-            highs[i - window:i + window + 1]
-        ):
-            df.iloc[
-                i, df.columns.get_loc("swing_high")
-            ] = True
-
-        if lows[i] == min(
-            lows[i - window:i + window + 1]
-        ):
-            df.iloc[
-                i, df.columns.get_loc("swing_low")
-            ] = True
-
-    # Only confirmed historical pivots are used.
-    confirmed_highs = df.loc[
-        df["swing_high"], "high"
-    ]
-
-    confirmed_lows = df.loc[
-        df["swing_low"], "low"
-    ]
-
-    last_high = (
-        float(confirmed_highs.iloc[-1])
-        if not confirmed_highs.empty else None
-    )
-
-    last_low = (
-        float(confirmed_lows.iloc[-1])
-        if not confirmed_lows.empty else None
-    )
-
-    close = float(df["close"].iloc[-1])
-
-    bos = "None"
-    choch = "None"
-
-    if last_high is not None and close > last_high:
-        bos = "Bullish BOS"
-
-    elif last_low is not None and close < last_low:
-        bos = "Bearish BOS"
-
-    if len(df) >= 10:
-        recent = df.tail(10)
-
-        old_trend = (
-            "Bullish"
-            if recent["ema20"].iloc[2]
-            > recent["ema50"].iloc[2]
-            else "Bearish"
-        )
-
-        new_trend = (
-            "Bullish"
-            if recent["ema20"].iloc[-1]
-            > recent["ema50"].iloc[-1]
-            else "Bearish"
-        )
-
-        if old_trend != new_trend:
-            choch = "Potential CHoCH: " + new_trend
-
-    return df, {
-        "last_swing_high": last_high,
-        "last_swing_low": last_low,
-        "bos": bos,
-        "choch": choch,
-    }
-
-
-# ==========================================
-# LIQUIDITY AND FAIR VALUE GAPS
-# ==========================================
-
-def find_fvgs(df):
-    gaps = []
-
-    if len(df) < 3:
-        return gaps
-
-    for i in range(2, len(df)):
-        candle = df.iloc[i]
-        two_back = df.iloc[i - 2]
-
-        if candle["low"] > two_back["high"]:
-            gaps.append({
-                "type": "Bullish FVG",
-                "low": float(two_back["high"]),
-                "high": float(candle["low"]),
-                "index": i,
-            })
-
-        elif candle["high"] < two_back["low"]:
-            gaps.append({
-                "type": "Bearish FVG",
-                "low": float(candle["high"]),
-                "high": float(two_back["low"]),
-                "index": i,
-            })
-
-    return gaps
-
-
-def find_order_blocks(df):
-    blocks = []
-
-    if len(df) < 10:
-        return blocks
-
-    start = max(1, len(df) - 80)
-
-    for i in range(start, len(df) - 1):
-        candle = df.iloc[i]
-        next_candle = df.iloc[i + 1]
-
-        if candle["close"] < candle["open"]:
-            if (
-                next_candle["close"] > candle["high"]
-                and next_candle["close"] > next_candle["open"]
-            ):
-                blocks.append({
-                    "type": "Potential Bullish Order Block",
-                    "low": float(candle["low"]),
-                    "high": float(candle["high"]),
-                    "index": i,
-                })
-
-        elif candle["close"] > candle["open"]:
-            if (
-                next_candle["close"] < candle["low"]
-                and next_candle["close"] < next_candle["open"]
-            ):
-                blocks.append({
-                    "type": "Potential Bearish Order Block",
-                    "low": float(candle["low"]),
-                    "high": float(candle["high"]),
-                    "index": i,
-                })
-
-    return blocks
-
-
-# ==========================================
-# SIGNAL ENGINE
-# ==========================================
-
-def analyze(df):
-    df = calculate_indicators(df)
-    df, structure = analyze_structure(df)
-
-    if len(df) < 50:
+import requests
+
+MODEL = "claude-sonnet-5-5"
+ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY")
+OANDA_KEY = os.environ.get("OANDA_API_KEY")
+OANDA_ACCOUNT = os.environ.get("OANDA_ACCOUNT_ID")
+OANDA_URL = "https://api-fxpractice.oanda.com"  # DEMO (practice) server
+
+SIGNALS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "signals_log.csv")
+
+GRANULARITIES = ["M1", "M5", "M15", "M30", "H1", "H4", "D", "W"]
+
+# ---- Markets to scan. Edit this list freely (use OANDA names like EUR_USD). ----
+FOREX_PAIRS = [
+    # majors
+    "EUR_USD", "GBP_USD", "USD_JPY", "USD_CHF", "AUD_USD", "USD_CAD", "NZD_USD",
+    # EUR crosses
+    "EUR_GBP", "EUR_JPY", "EUR_CHF", "EUR_AUD", "EUR_CAD", "EUR_NZD",
+    # GBP crosses
+    "GBP_JPY", "GBP_CHF", "GBP_AUD", "GBP_CAD", "GBP_NZD",
+    # others
+    "AUD_JPY", "AUD_CHF", "AUD_CAD", "AUD_NZD",
+    "CAD_JPY", "CAD_CHF", "CHF_JPY",
+    "NZD_JPY", "NZD_CHF", "NZD_CAD",
+]
+OTHER_MARKETS = [
+    "XAU_USD", "XAG_USD",  # gold, silver
+    "US30_USD", "NAS100_USD", "SPX500_USD", "DE30_EUR", "UK100_GBP",  # indices
+    "BTC_USD", "ETH_USD",  # crypto (not offered on every OANDA account; skipped if missing)
+]
+WATCHLIST = FOREX_PAIRS + OTHER_MARKETS
+
+NOT_FOREX = {"XAU", "XAG", "XPT", "XPD", "XCU", "BTC", "ETH", "LTC", "BCH"}
+
+# ---- Signal rules (simple and fixed, so the same data always gives the same signal) ----
+SL_ATR = 1.5   # stop-loss distance = 1.5 x ATR
+TP_ATR = 3.0   # take-profit distance = 3.0 x ATR  (risk:reward 1:2)
+MAX_SPREAD_FRACTION = 0.2  # skip if spread is more than 20% of the stop distance
+
+SYSTEM_PROMPT = """You are a forex trading assistant. You help the user understand markets: technical analysis, fundamentals, economic news, risk management and position sizing.
+
+Rules:
+- Use the tools to get live prices, candles, signals and the economic calendar. Never invent prices, levels or news.
+- Signals from get_signal and scan_market are RULE-BASED (trend from SMA20/SMA50, RSI filter, ATR stops). Present their levels exactly as given. You may explain them, point out risks, and check the calendar for news on the currencies involved, but do not change the levels unless the user asks.
+- The signal score ranks how clean the trend setup is. It is NOT a probability of winning. Say so if asked.
+- Be clear and concise. Explain your reasoning step by step.
+- Never promise profits or guarantee outcomes. Always mention risk management (stop-loss, small risk per trade).
+- You are not a financial advisor. This is educational analysis, and the user is testing on a demo account.
+- You cannot place trades."""
+
+TOOLS = [
+    {
+        "name": "get_live_price",
+        "description": "Get the current live bid, ask and spread for an instrument from the OANDA demo feed.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "instrument": {"type": "string", "description": "Instrument like EUR_USD, USD_JPY, XAU_USD, US30_USD"}
+            },
+            "required": ["instrument"],
+        },
+    },
+    {
+        "name": "get_candles",
+        "description": (
+            "Get recent candles for an instrument plus computed indicators (SMA20, SMA50, RSI14, ATR14, "
+            "period high/low). Use for trend and level analysis."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "instrument": {"type": "string", "description": "Instrument like EUR_USD"},
+                "granularity": {"type": "string", "enum": GRANULARITIES, "description": "Candle size. Default H1."},
+                "count": {"type": "integer", "description": "Number of candles (20 to 200). Default 100."},
+            },
+            "required": ["instrument"],
+        },
+    },
+    {
+        "name": "get_signal",
+        "description": (
+            "Get the rule-based trade signal (BUY, SELL or NO TRADE) for ONE instrument, with entry, "
+            "stop-loss, take-profit and a setup score."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "instrument": {"type": "string", "description": "Instrument like EUR_USD or XAU_USD"},
+                "granularity": {"type": "string", "enum": GRANULARITIES, "description": "Chart timeframe. Default H1."},
+            },
+            "required": ["instrument"],
+        },
+    },
+    {
+        "name": "scan_market",
+        "description": (
+            "Scan the whole watchlist (28 forex pairs, gold, silver, indices, crypto) and return the best "
+            "rule-based signals ranked by setup score. Use for 'what is the best setup right now?'."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "granularity": {"type": "string", "enum": GRANULARITIES, "description": "Chart timeframe. Default H1."},
+                "top_n": {"type": "integer", "description": "How many top signals to return. Default 5."},
+            },
+        },
+    },
+    {
+        "name": "get_economic_calendar",
+        "description": "Get this week's economic calendar events, optionally filtered by currency and minimum impact.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "currency": {"type": "string", "description": "Currency code like USD. Optional."},
+                "impact": {"type": "string", "enum": ["High", "Medium", "Low"], "description": "Minimum impact. Default Medium."},
+            },
+        },
+    },
+]
+
+
+# ---------- helpers ----------
+
+def norm_instrument(s):
+    s = str(s).upper().replace("/", "_").replace("-", "_").replace(" ", "")
+    if "_" not in s and len(s) == 6:
+        s = s[:3] + "_" + s[3:]
+    return s
+
+
+def norm_gran(g):
+    g = str(g or "H1").upper()
+    g = {"D1": "D", "W1": "W", "DAILY": "D", "WEEKLY": "W"}.get(g, g)
+    if g not in GRANULARITIES:
+        raise ValueError("Timeframe must be one of: " + ", ".join(GRANULARITIES))
+    return g
+
+
+def is_forex(inst):
+    a, _, b = inst.partition("_")
+    return len(a) == 3 and len(b) == 3 and a not in NOT_FOREX
+
+
+def pip_size(inst):
+    """Pip size for forex pairs; None for gold, indices and crypto."""
+    if not is_forex(inst):
         return None
+    return 0.01 if inst.endswith("_JPY") else 0.0001
 
-    last = df.iloc[-1]
 
-    price = float(last["close"])
-    atr = float(last["atr"])
-    rsi = float(last["rsi"])
+def decimals(inst):
+    if not is_forex(inst):
+        return 2
+    return 3 if inst.endswith("_JPY") else 5
 
-    if not np.isfinite(atr) or atr <= 0:
-        return None
 
-    if not np.isfinite(rsi):
-        return None
+def dist_text(inst, d):
+    ps = pip_size(inst)
+    return f"{d / ps:.1f} pips" if ps else f"{d:.2f} pts"
 
-    buy_score = 0
-    sell_score = 0
-    reasons = []
 
-    # Trend
-    if last["ema20"] > last["ema50"]:
-        buy_score += 2
-        reasons.append("EMA trend is bullish")
-
-    elif last["ema20"] < last["ema50"]:
-        sell_score += 2
-        reasons.append("EMA trend is bearish")
-
-    # Longer-term trend
-    if last["close"] > last["ema200"]:
-        buy_score += 1
-        reasons.append("Price above EMA 200")
-
-    elif last["close"] < last["ema200"]:
-        sell_score += 1
-        reasons.append("Price below EMA 200")
-
-    # RSI momentum
-    if 50 < rsi < 70:
-        buy_score += 1
-        reasons.append("Bullish RSI momentum")
-
-    elif 30 < rsi < 50:
-        sell_score += 1
-        reasons.append("Bearish RSI momentum")
-
-    # Market structure
-    if structure["bos"] == "Bullish BOS":
-        buy_score += 2
-        reasons.append("Bullish structure breakout")
-
-    elif structure["bos"] == "Bearish BOS":
-        sell_score += 2
-        reasons.append("Bearish structure breakout")
-
-    # Recent FVGs and order blocks
-    fvgs = find_fvgs(df)
-    blocks = find_order_blocks(df)
-
-    for gap in fvgs[-10:]:
-        if gap["low"] <= price <= gap["high"]:
-            if gap["type"] == "Bullish FVG":
-                buy_score += 1
-                reasons.append("Price inside bullish FVG")
-
-            else:
-                sell_score += 1
-                reasons.append("Price inside bearish FVG")
-
-    for block in blocks[-10:]:
-        if block["low"] <= price <= block["high"]:
-            if "Bullish" in block["type"]:
-                buy_score += 1
-                reasons.append("Price inside potential bullish OB")
-
-            else:
-                sell_score += 1
-                reasons.append("Price inside potential bearish OB")
-
-    if buy_score >= 4 and buy_score >= sell_score + 2:
-        signal = "BUY"
-
-    elif sell_score >= 4 and sell_score >= buy_score + 2:
-        signal = "SELL"
-
-    else:
-        signal = "WAIT"
-
-    # Illustrative volatility-based levels
-    if signal == "BUY":
-        entry = price
-        stop_loss = price - (1.5 * atr)
-        take_profit = price + (3.0 * atr)
-
-    elif signal == "SELL":
-        entry = price
-        stop_loss = price + (1.5 * atr)
-        take_profit = price - (3.0 * atr)
-
-    else:
-        entry = price
-        stop_loss = np.nan
-        take_profit = np.nan
-
-    total = buy_score + sell_score
-
-    confidence = (
-        round(100 * max(buy_score, sell_score) / total)
-        if total > 0 else 0
+def oanda_get(path, params=None):
+    r = requests.get(
+        OANDA_URL + path,
+        headers={"Authorization": f"Bearer {OANDA_KEY}"},
+        params=params,
+        timeout=15,
     )
+    if r.status_code != 200:
+        try:
+            msg = r.json().get("errorMessage", r.text)
+        except Exception:
+            msg = r.text
+        raise RuntimeError(f"OANDA error {r.status_code}: {msg}")
+    return r.json()
 
-    confidence = min(confidence, 95)
 
+def sma(values, n):
+    return sum(values[-n:]) / n if len(values) >= n else None
+
+
+def rsi(closes, n=14):
+    if len(closes) < n + 1:
+        return None
+    gains, losses = [], []
+    for i in range(1, len(closes)):
+        d = closes[i] - closes[i - 1]
+        gains.append(max(d, 0))
+        losses.append(max(-d, 0))
+    avg_gain = sum(gains[:n]) / n
+    avg_loss = sum(losses[:n]) / n
+    for i in range(n, len(gains)):  # Wilder smoothing
+        avg_gain = (avg_gain * (n - 1) + gains[i]) / n
+        avg_loss = (avg_loss * (n - 1) + losses[i]) / n
+    if avg_loss == 0:
+        return 100.0
+    return 100 - 100 / (1 + avg_gain / avg_loss)
+
+
+def atr(highs, lows, closes, n=14):
+    if len(closes) < n + 1:
+        return None
+    trs = []
+    for i in range(1, len(closes)):
+        trs.append(max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1])))
+    a = sum(trs[:n]) / n
+    for t in trs[n:]:
+        a = (a * (n - 1) + t) / n
+    return a
+
+
+def fetch_ohlc(inst, gran, count):
+    """Completed candles only, as parallel lists."""
+    data = oanda_get(
+        f"/v3/instruments/{inst}/candles",
+        {"granularity": gran, "count": count, "price": "M"},
+    )
+    cs = [c for c in data["candles"] if c.get("complete")]
     return {
-        "df": df,
-        "price": price,
-        "atr": atr,
-        "rsi": rsi,
-        "signal": signal,
-        "buy_score": buy_score,
-        "sell_score": sell_score,
-        "confidence": confidence,
-        "entry": entry,
-        "sl": stop_loss,
-        "tp": take_profit,
-        "reasons": reasons,
-        "structure": structure,
-        "fvgs": fvgs,
-        "blocks": blocks,
+        "time": [c["time"] for c in cs],
+        "o": [float(c["mid"]["o"]) for c in cs],
+        "h": [float(c["mid"]["h"]) for c in cs],
+        "l": [float(c["mid"]["l"]) for c in cs],
+        "c": [float(c["mid"]["c"]) for c in cs],
     }
 
 
-# ==========================================
-# SIDEBAR
-# ==========================================
+def get_prices(instruments):
+    """Live prices for many instruments. Missing/unavailable ones are simply left out."""
+    out = {}
+    for i in range(0, len(instruments), 20):
+        chunk = instruments[i:i + 20]
+        try:
+            prices = oanda_get(f"/v3/accounts/{OANDA_ACCOUNT}/pricing", {"instruments": ",".join(chunk)})["prices"]
+        except RuntimeError:
+            prices = []  # one bad name can fail the batch, so retry one by one
+            for inst in chunk:
+                try:
+                    prices += oanda_get(f"/v3/accounts/{OANDA_ACCOUNT}/pricing", {"instruments": inst})["prices"]
+                except RuntimeError:
+                    pass
+        for p in prices:
+            if p.get("bids") and p.get("asks"):
+                out[p["instrument"]] = {
+                    "bid": float(p["bids"][0]["price"]),
+                    "ask": float(p["asks"][0]["price"]),
+                    "time": p.get("time"),
+                    "tradeable": p.get("tradeable", True),
+                }
+    return out
 
-st.sidebar.header("⚙️ Terminal Settings")
 
-market = st.sidebar.selectbox(
-    "Select Market",
-    list(MARKETS.keys())
-)
+# ---------- tools ----------
 
-timeframe = st.sidebar.selectbox(
-    "Timeframe",
-    list(TIMEFRAMES.keys())
-)
+def get_live_price(instrument):
+    inst = norm_instrument(instrument)
+    q = get_prices([inst]).get(inst)
+    if not q:
+        return {"error": f"No price for {inst}. Check the name or whether your account offers it."}
+    return {
+        "instrument": inst,
+        "bid": q["bid"],
+        "ask": q["ask"],
+        "spread": dist_text(inst, q["ask"] - q["bid"]),
+        "time": q["time"],
+        "tradeable": q["tradeable"],
+    }
 
-risk_percent = st.sidebar.slider(
-    "Illustrative risk per trade (%)",
-    min_value=0.25,
-    max_value=2.0,
-    value=1.0,
-    step=0.25
-)
 
-account_balance = st.sidebar.number_input(
-    "Account balance",
-    min_value=0.0,
-    value=1000.0,
-    step=100.0
-)
+def get_candles(instrument, granularity="H1", count=100):
+    inst = norm_instrument(instrument)
+    gran = norm_gran(granularity)
+    count = max(20, min(200, int(count or 100)))
+    d = fetch_ohlc(inst, gran, count)
+    cl, h, l = d["c"], d["h"], d["l"]
+    if len(cl) < 20:
+        return {"error": "Not enough completed candles returned."}
+    a = atr(h, l, cl)
+    ps = pip_size(inst)
+    dp = decimals(inst)
 
-if st.sidebar.button("🔄 Refresh Market Data"):
-    st.cache_data.clear()
+    def r(x):
+        return None if x is None else round(x, dp)
 
-# ==========================================
-# RUN ANALYSIS
-# ==========================================
+    rs = rsi(cl)
+    return {
+        "instrument": inst,
+        "granularity": gran,
+        "candles_used": len(cl),
+        "last_close": r(cl[-1]),
+        "sma20": r(sma(cl, 20)),
+        "sma50": r(sma(cl, 50)),
+        "rsi14": None if rs is None else round(rs, 1),
+        "atr14": r(a),
+        "atr14_in_pips": None if (a is None or not ps) else round(a / ps, 1),
+        "period_high": r(max(h)),
+        "period_low": r(min(l)),
+        "last_10_candles": [
+            {"time": d["time"][i][:16], "o": r(d["o"][i]), "h": r(h[i]), "l": r(l[i]), "c": r(cl[i])}
+            for i in range(-10, 0)
+        ],
+    }
 
-interval, period = TIMEFRAMES[timeframe]
 
-with st.spinner("Downloading and analyzing market data..."):
-    data = get_data(
-        MARKETS[market],
-        interval,
-        period
+def get_economic_calendar(currency=None, impact="Medium"):
+    r = requests.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json", timeout=15)
+    if r.status_code != 200:
+        return {"error": "Calendar source unavailable right now."}
+    rank = {"Low": 1, "Medium": 2, "High": 3}
+    minimum = rank.get(impact, 2)
+    cur = currency.upper() if currency else None
+    events = [
+        {
+            "date": e.get("date"),
+            "currency": e.get("country"),
+            "event": e.get("title"),
+            "impact": e.get("impact"),
+            "forecast": e.get("forecast"),
+            "previous": e.get("previous"),
+        }
+        for e in r.json()
+        if rank.get(e.get("impact"), 0) >= minimum and (not cur or e.get("country") == cur)
+    ][:40]
+    return {"count": len(events), "events": events}
+
+
+# ---------- signals ----------
+
+def compute_signal(inst, gran="H1", quote=None):
+    """Fixed rules. Same data in, same signal out.
+
+    BUY : price > SMA20 > SMA50, SMA20 rising, RSI between 45 and 68
+    SELL: price < SMA20 < SMA50, SMA20 falling, RSI between 32 and 55
+    Stop = 1.5 x ATR, target = 3 x ATR (risk:reward 1:2). Skipped if the spread is too wide.
+    """
+    inst = norm_instrument(inst)
+    gran = norm_gran(gran)
+    out = {"instrument": inst, "granularity": gran, "signal": "NO TRADE", "reason": "", "score": 0}
+
+    d = fetch_ohlc(inst, gran, 120)
+    cl, h, l = d["c"], d["h"], d["l"]
+    if len(cl) < 60:
+        out["reason"] = "Not enough candle history"
+        return out
+
+    s20, s50, s20_prev = sma(cl, 20), sma(cl, 50), sma(cl[:-5], 20)
+    rs, a = rsi(cl), atr(h, l, cl)
+    dp = decimals(inst)
+    out["candle_time"] = d["time"][-1]
+    out["rsi"] = round(rs, 1)
+    out["atr"] = round(a, dp + 1)
+
+    up = cl[-1] > s20 > s50 and s20 > s20_prev
+    down = cl[-1] < s20 < s50 and s20 < s20_prev
+    out["trend"] = "UP" if up else "DOWN" if down else "MIXED"
+
+    if quote and quote.get("tradeable") is False:
+        out["reason"] = "Market is closed right now"
+        return out
+
+    side = None
+    if up:
+        if 45 <= rs <= 68:
+            side = "BUY"
+        else:
+            out["reason"] = f"Uptrend, but RSI {rs:.0f} is outside the 45-68 entry zone"
+    elif down:
+        if 32 <= rs <= 55:
+            side = "SELL"
+        else:
+            out["reason"] = f"Downtrend, but RSI {rs:.0f} is outside the 32-55 entry zone"
+    else:
+        out["reason"] = "No clear trend (price, SMA20 and SMA50 are not aligned)"
+    if not side:
+        return out
+
+    if quote:
+        entry = quote["ask"] if side == "BUY" else quote["bid"]
+        spread = quote["ask"] - quote["bid"]
+    else:
+        entry, spread = cl[-1], 0.0
+    sl_d, tp_d = SL_ATR * a, TP_ATR * a
+    if spread > MAX_SPREAD_FRACTION * sl_d:
+        out["reason"] = "Spread is too wide compared with the stop distance"
+        return out
+
+    sign = 1 if side == "BUY" else -1
+    strength = abs(s20 - s50) / a
+    bonus = 15 if (side == "BUY" and 50 <= rs <= 62) or (side == "SELL" and 38 <= rs <= 50) else 0
+    out.update(
+        signal=side,
+        entry=round(entry, dp),
+        sl=round(entry - sign * sl_d, dp),
+        tp=round(entry + sign * tp_d, dp),
+        sl_distance=dist_text(inst, sl_d),
+        tp_distance=dist_text(inst, tp_d),
+        rr="1:2",
+        score=min(100, int(strength * 30) + bonus),
+        reason="Trend and RSI aligned",
+    )
+    return out
+
+
+def log_signals(signals):
+    """Save BUY/SELL signals to the CSV (one row per instrument/timeframe/candle)."""
+    fields = ["logged_at", "candle_time", "instrument", "granularity", "signal", "entry", "sl", "tp", "score"]
+    seen = set()
+    exists = os.path.exists(SIGNALS_FILE)
+    if exists:
+        with open(SIGNALS_FILE, newline="") as f:
+            seen = {(r["instrument"], r["granularity"], r["candle_time"]) for r in csv.DictReader(f)}
+    new_rows = [
+        s for s in signals
+        if s["signal"] in ("BUY", "SELL") and (s["instrument"], s["granularity"], s["candle_time"]) not in seen
+    ]
+    if not new_rows:
+        return 0
+    with open(SIGNALS_FILE, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        if not exists:
+            w.writeheader()
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+        for s in new_rows:
+            w.writerow({"logged_at": now, **{k: s[k] for k in fields[1:]}})
+    return len(new_rows)
+
+
+def get_signal(instrument, granularity="H1"):
+    inst = norm_instrument(instrument)
+    sig = compute_signal(inst, granularity, get_prices([inst]).get(inst))
+    log_signals([sig])
+    return sig
+
+
+def scan_market(granularity="H1", top_n=None):
+    gran = norm_gran(granularity)
+    prices = get_prices(WATCHLIST)
+    if not prices:
+        raise RuntimeError("Could not get any prices from OANDA.")
+    skipped = [i for i in WATCHLIST if i not in prices]
+    todo = [i for i in WATCHLIST if i in prices]
+
+    def work(inst):
+        try:
+            return compute_signal(inst, gran, prices[inst])
+        except Exception as e:
+            return {"instrument": inst, "error": str(e)}
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        results = list(ex.map(work, todo))
+
+    skipped += [r["instrument"] for r in results if "error" in r]
+    good = [r for r in results if "error" not in r]
+    signals = sorted((r for r in good if r["signal"] != "NO TRADE"), key=lambda r: r["score"], reverse=True)
+    log_signals(signals)
+    return {
+        "granularity": gran,
+        "scanned": len(good),
+        "no_trade_count": len(good) - len(signals),
+        "skipped_unavailable": skipped,
+        "signals": signals[:top_n] if top_n else signals,
+    }
+
+
+def results_report():
+    """Check how every logged signal turned out, using candles after the signal."""
+    if not os.path.exists(SIGNALS_FILE):
+        print("No signals logged yet. Run 'scan H1' first.\n")
+        return
+    with open(SIGNALS_FILE, newline="") as f:
+        rows = list(csv.DictReader(f))
+    wins = losses = still_open = 0
+    net_r = 0.0
+    lines = []
+    for r in rows:
+        entry, sl, tp = float(r["entry"]), float(r["sl"]), float(r["tp"])
+        buy = r["signal"] == "BUY"
+        risk = abs(entry - sl)
+        r_mult = abs(tp - entry) / risk if risk else 0.0
+        outcome = "OPEN"
+        try:
+            data = oanda_get(
+                f"/v3/instruments/{r['instrument']}/candles",
+                {"granularity": r["granularity"], "from": r["candle_time"], "count": 500, "price": "M"},
+            )
+            for c in data["candles"]:
+                if c["time"] <= r["candle_time"] or not c.get("complete"):
+                    continue
+                hi, lo = float(c["mid"]["h"]), float(c["mid"]["l"])
+                hit_tp = hi >= tp if buy else lo <= tp
+                hit_sl = lo <= sl if buy else hi >= sl
+                if hit_sl:  # if both are touched in one candle, count the loss (conservative)
+                    outcome = "LOSS"
+                    break
+                if hit_tp:
+                    outcome = "WIN"
+                    break
+        except RuntimeError:
+            outcome = "?"
+        if outcome == "WIN":
+            wins += 1
+            net_r += r_mult
+        elif outcome == "LOSS":
+            losses += 1
+            net_r -= 1
+        elif outcome == "OPEN":
+            still_open += 1
+        lines.append(f"  {r['logged_at']}  {r['instrument']:<9} {r['granularity']:<3} {r['signal']:<4} -> {outcome}")
+
+    closed = wins + losses
+    print(f"\nSignals logged: {len(rows)}   Wins: {wins}   Losses: {losses}   Still open: {still_open}")
+    if closed:
+        print(f"Win rate (closed): {wins / closed * 100:.0f}%   Net result: {net_r:+.1f} R  (1 R = the risk on one trade)")
+    print("Last signals:")
+    print("\n".join(lines[-15:]))
+    print("Note: uses mid prices and ignores spread, so real results would be slightly worse.\n")
+
+
+def run_tool(name, args):
+    try:
+        if name == "get_live_price":
+            return get_live_price(**args)
+        if name == "get_candles":
+            return get_candles(**args)
+        if name == "get_signal":
+            return get_signal(**args)
+        if name == "scan_market":
+            return scan_market(args.get("granularity", "H1"), args.get("top_n") or 5)
+        if name == "get_economic_calendar":
+            return get_economic_calendar(**args)
+        return {"error": "Unknown tool"}
+    except Exception as e:  # report problems to Claude so it can tell the user
+        return {"error": str(e)}
+
+
+# ---------- Claude ----------
+
+def call_claude(messages):
+    r = requests.post(
+        "https://api.anthropic.com/v1/messages",
+        headers={
+            "x-api-key": ANTHROPIC_KEY,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        },
+        json={
+            "model": MODEL,
+            "max_tokens": 1500,
+            "system": SYSTEM_PROMPT,
+            "tools": TOOLS,
+            "messages": messages,
+        },
+        timeout=90,
+    )
+    data = r.json()
+    if r.status_code != 200:
+        raise RuntimeError(data.get("error", {}).get("message", r.text))
+    return data
+
+
+def ask(history, question):
+    """Answer one question. Tool calls stay local; history keeps only the plain Q&A."""
+    messages = history[-20:] + [{"role": "user", "content": question}]
+    for _ in range(6):
+        data = call_claude(messages)
+        if data["stop_reason"] != "tool_use":
+            return "".join(b.get("text", "") for b in data["content"]).strip()
+        messages.append({"role": "assistant", "content": data["content"]})
+        results = []
+        for block in data["content"]:
+            if block["type"] == "tool_use":
+                print(f"  [fetching {block['name']} ...]")
+                result = run_tool(block["name"], block["input"])
+                results.append(
+                    {"type": "tool_result", "tool_use_id": block["id"], "content": json.dumps(result)}
+                )
+        messages.append({"role": "user", "content": results})
+    return "I needed too many lookups for that. Try a more specific question."
+
+
+# ---------- terminal ----------
+
+def format_signal(s):
+    head = f"{s['instrument']} ({s['granularity']}): "
+    if s["signal"] == "NO TRADE":
+        return head + "NO TRADE - " + s["reason"]
+    return (
+        head + f"{s['signal']}   [setup score {s['score']}/100]\n"
+        f"    Entry {s['entry']}   SL {s['sl']} ({s['sl_distance']})   TP {s['tp']} ({s['tp_distance']})   R:R {s['rr']}\n"
+        f"    Trend {s['trend']}, RSI {s['rsi']}   (candle {s['candle_time'][:16]})"
     )
 
-if data.empty:
-    st.error(
-        "No market data returned. Check your connection, "
-        "ticker availability, and Yahoo Finance limits."
-    )
-    st.stop()
 
-if timeframe == "4 Hours":
-    data = data.resample("4h").agg({
-        "open": "first",
-        "high": "max",
-        "low": "min",
-        "close": "last",
-        "volume": "sum",
-    }).dropna(subset=["open", "high", "low", "close"])
-
-result = analyze(data)
-
-if result is None:
-    st.error("Not enough valid data to analyze this market.")
-    st.stop()
-
-df = result["df"]
-
-# ==========================================
-# DATA FRESHNESS
-# ==========================================
-
-latest_time = pd.Timestamp(df.index[-1])
-
-if latest_time.tzinfo is None:
-    latest_time = latest_time.tz_localize("UTC")
-else:
-    latest_time = latest_time.tz_convert("UTC")
-
-now = pd.Timestamp.now(tz="UTC")
-
-age_minutes = max(
-    0,
-    (now - latest_time).total_seconds() / 60
-)
-
-st.caption(
-    f"Last candle: {latest_time.strftime('%Y-%m-%d %H:%M UTC')} "
-    f"| Candle age: {age_minutes:.0f} minutes "
-    "| Data provider: Yahoo Finance"
-)
-
-if age_minutes > 180:
-    st.warning(
-        "Market data may be stale. Verify prices with your broker."
-    )
-
-# ==========================================
-# DASHBOARD METRICS
-# ==========================================
-
-c1, c2, c3, c4 = st.columns(4)
-
-c1.metric("Market", market)
-c2.metric("Current Price", f"{result['price']:.5f}")
-c3.metric("AI Signal", result["signal"])
-c4.metric("Setup Score", f"{result['confidence']}%")
-
-st.progress(result["confidence"] / 100)
-
-st.caption(
-    "Setup score measures agreement among selected indicators. "
-    "It is NOT a statistically calibrated probability of profit."
-)
-
-# ==========================================
-# TRADE PLAN
-# ==========================================
-
-st.subheader("🎯 Trade Setup")
-
-a, b, c = st.columns(3)
-
-a.metric(
-    "Entry Reference",
-    f"{result['entry']:.5f}"
-)
-
-if result["signal"] != "WAIT":
-    b.metric("Stop Loss", f"{result['sl']:.5f}")
-    c.metric("Take Profit", f"{result['tp']:.5f}")
-
-    risk_distance = abs(result["entry"] - result["sl"])
-
-    if risk_distance > 0:
-        reward_distance = abs(
-            result["tp"] - result["entry"]
-        )
-
-        rr = reward_distance / risk_distance
-
-        st.write(f"**Planned reward-to-risk:** 1:{rr:.2f}")
-
-        risk_cash = account_balance * risk_percent / 100
-
-        st.write(
-            f"**Illustrative risk budget:** {risk_cash:.2f} "
-            "account-currency units"
-        )
-
-        st.caption(
-            "Position size depends on the instrument, contract size, "
-            "pip value, account currency, and broker specifications. "
-            "This script does not calculate executable lot sizes."
-        )
-else:
-    st.info(
-        "No sufficiently aligned setup. Wait for more confirmation."
-    )
-
-# ==========================================
-# ANALYSIS REASONS
-# ==========================================
-
-st.subheader("🧠 AI Analysis")
-
-if result["reasons"]:
-    for reason in dict.fromkeys(result["reasons"]):
-        st.write(f"• {reason}")
-else:
-    st.write("No strong indicator confirmation.")
-
-structure = result["structure"]
-
-st.write(f"**Market Structure:** {structure['bos']}")
-st.write(f"**Potential CHoCH:** {structure['choch']}")
-
-if structure["last_swing_high"] is not None:
-    st.write(
-        f"**Last swing high:** "
-        f"{structure['last_swing_high']:.5f}"
-    )
-
-if structure["last_swing_low"] is not None:
-    st.write(
-        f"**Last swing low:** "
-        f"{structure['last_swing_low']:.5f}"
-    )
-
-# ==========================================
-# INTERACTIVE PRICE CHART
-# ==========================================
-
-st.subheader("📊 Interactive Trading Chart")
-
-chart_df = df.tail(200)
-
-fig = go.Figure()
-
-fig.add_trace(go.Candlestick(
-    x=chart_df.index,
-    open=chart_df["open"],
-    high=chart_df["high"],
-    low=chart_df["low"],
-    close=chart_df["close"],
-    name="Candles"
-))
-
-fig.add_trace(go.Scatter(
-    x=chart_df.index,
-    y=chart_df["ema20"],
-    name="EMA 20",
-    line=dict(width=1.5)
-))
-
-fig.add_trace(go.Scatter(
-    x=chart_df.index,
-    y=chart_df["ema50"],
-    name="EMA 50",
-    line=dict(width=1.5)
-))
-
-fig.add_trace(go.Scatter(
-    x=chart_df.index,
-    y=chart_df["ema200"],
-    name="EMA 200",
-    line=dict(width=1)
-))
-
-if result["signal"] != "WAIT":
-    fig.add_hline(
-        y=result["entry"],
-        annotation_text="Entry reference"
-    )
-
-    fig.add_hline(
-        y=result["sl"],
-        annotation_text="Stop loss"
-    )
-
-    fig.add_hline(
-        y=result["tp"],
-        annotation_text="Take profit"
-    )
-
-fig.update_layout(
-    height=650,
-    xaxis_rangeslider_visible=False,
-    template="plotly_dark",
-    legend=dict(orientation="h"),
-    margin=dict(l=10, r=10, t=30, b=10)
-)
-
-st.plotly_chart(fig, use_container_width=True)
-
-# ==========================================
-# FAIR VALUE GAP TABLE
-# ==========================================
-
-st.subheader("🟦 Fair Value Gaps")
-
-if result["fvgs"]:
-    fvg_df = pd.DataFrame(result["fvgs"][-15:])
-
-    fvg_df["low"] = fvg_df["low"].round(5)
-    fvg_df["high"] = fvg_df["high"].round(5)
-
-    st.dataframe(
-        fvg_df[["type", "low", "high"]],
-        use_container_width=True,
-        hide_index=True
-    )
-else:
-    st.info("No fair value gaps identified.")
-
-# ==========================================
-# ORDER BLOCK TABLE
-# ==========================================
-
-st.subheader("🟨 Potential Order Blocks")
-
-if result["blocks"]:
-    ob_df = pd.DataFrame(result["blocks"][-15:])
-
-    ob_df["low"] = ob_df["low"].round(5)
-    ob_df["high"] = ob_df["high"].round(5)
-
-    st.dataframe(
-        ob_df[["type", "low", "high"]],
-        use_container_width=True,
-        hide_index=True
-    )
-else:
-    st.info("No potential order blocks identified.")
-
-# ==========================================
-# RSI PANEL
-# ==========================================
-
-st.subheader("📉 RSI Momentum")
-
-rsi_fig = go.Figure()
-
-rsi_fig.add_trace(go.Scatter(
-    x=chart_df.index,
-    y=chart_df["rsi"],
-    name="RSI",
-    line=dict(width=2)
-))
-
-rsi_fig.add_hline(y=70, line_dash="dash")
-rsi_fig.add_hline(y=50, line_dash="dot")
-rsi_fig.add_hline(y=30, line_dash="dash")
-
-rsi_fig.update_layout(
-    height=280,
-    yaxis=dict(range=[0, 100]),
-    template="plotly_dark",
-    xaxis_rangeslider_visible=False
-)
-
-st.plotly_chart(rsi_fig, use_container_width=True)
-
-# ==========================================
-# DATA TABLE
-# ==========================================
-
-with st.expander("View Recent Market Data"):
-    st.dataframe(
-        df.tail(50).sort_index(ascending=False),
-        use_container_width=True
-    )
-
-# ==========================================
-# DISCLAIMER
-# ==========================================
-
-st.divider()
-
-st.caption(
-    "LOPEZ FX AI is an experimental market-analysis tool. "
-    "Signals are heuristic, not validated trading probabilities. "
-    "Yahoo Finance data can be delayed, incomplete, or different "
-    "from broker prices. SMC zones are approximate and require "
-    "testing. No orders are placed by this application. "
-    "Backtest and paper-trade before considering live use."
-)
-
-st.caption(
-    "Last analysis generated: "
-    + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-)
-
+def print_scan(res):
+    sigs = res["signals"]
+    print(f"\nScan {res['granularity']}: {res['scanned']} markets scanned, {len(sigs)} signals, "
+          f"{res['no_trade_count']} with no trade.")
+    if res["skipped_unavailable"]:
+        print("Not available on your account (skipped): " + ", ".join(res["skipped_unavailable"]))
+    if not sigs:
+        print("No signals right now. That is normal: waiting is part of trading.\n")
+        return
+    print(f"\n{'#':<3}{'Market':<11}{'Signal':<7}{'Score':<6}{'Entry':<11}{'Stop-loss':<11}{'Take-profit':<12}{'RSI'}")
+    for i, s in enumerate(sigs, 1):
+        print(f"{i:<3}{s['instrument']:<11}{s['signal']:<7}{s['score']:<6}{s['entry']:<11}{s['sl']:<11}{s['tp']:<12}{s['rsi']}")
+    print()
+
+
+def check_setup():
+    missing = [
+        n
+        for n, v in [
+            ("ANTHROPIC_API_KEY", ANTHROPIC_KEY),
+            ("OANDA_API_KEY", OANDA_KEY),
+            ("OANDA_ACCOUNT_ID", OANDA_ACCOUNT),
+        ]
+        if not v
+    ]
+    if missing:
+        print("Missing environment variables: " + ", ".join(missing))
+        print("Set them first, then run again. See the setup steps.")
+        sys.exit(1)
+    try:
+        p = get_live_price("EUR_USD")
+        if "error" in p:
+            raise RuntimeError(p["error"])
+        print(f"OANDA demo connected. EUR/USD live: bid {p['bid']} / ask {p['ask']}")
+    except Exception as e:
+        print("Could not connect to OANDA:", e)
+        print("Check OANDA_API_KEY and OANDA_ACCOUNT_ID (use your DEMO/practice details).")
+        sys.exit(1)
+
+
+HELP = """Commands:
+  scan H1            scan the whole market on a timeframe (M15, H1, H4, D ...) and rank signals
+  signal EURUSD H4   signal for one market (gold: XAU_USD, Dow: US30_USD)
+  results            see how your logged signals turned out
+  help / quit
+Anything else is normal chat, e.g. "What's the best setup right now?" """
+
+
+def main():
+    check_setup()
+    print("\nForex AI ready.")
+    print(HELP)
+    print("Educational only, not financial advice. Signals are rule-based and unproven: test on demo.\n")
+    history = []
+    while True:
+        try:
+            q = input("You: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not q:
+            continue
+        parts = q.split()
+        cmd = parts[0].lower()
+        try:
+            if cmd in {"quit", "exit", "q"}:
+                break
+            elif cmd == "help":
+                print(HELP + "\n")
+            elif cmd == "results":
+                results_report()
+            elif cmd == "scan":
+                gran = norm_gran(parts[1] if len(parts) > 1 else "H1")
+                print(f"Scanning {len(WATCHLIST)} markets on {gran} ... (about a minute)")
+                res = scan_market(gran)
+                print_scan(res)
+                if res["signals"]:
+                    top = res["signals"][:3]
+                    print("AI commentary on the top signals ...")
+                    print("\nAI: " + ask([], (
+                        "Here are the top rule-based signals from my market scan. Check this week's economic "
+                        "calendar for the currencies involved. For each signal, give 2-3 lines: what the setup "
+                        "is, any news risk, and the main thing that would invalidate it. Keep it short.\n"
+                        + json.dumps(top)
+                    )) + "\n")
+            elif cmd == "signal" and len(parts) >= 2:
+                sig = get_signal(parts[1], parts[2] if len(parts) > 2 else "H1")
+                print("\n" + format_signal(sig) + "\n")
+                print("AI: " + ask([], (
+                    "Here is a rule-based signal. Briefly explain it, check this week's economic calendar for "
+                    "the currencies involved, and warn me about any news risk. Keep it short.\n" + json.dumps(sig)
+                )) + "\n")
+            else:
+                answer = ask(history, q)
+                print(f"\nAI: {answer}\n")
+                history += [{"role": "user", "content": q}, {"role": "assistant", "content": answer}]
+        except Exception as e:
+            print("Error:", e, "\n")
+
+
+if __name__ == "__main__":
+    main()
