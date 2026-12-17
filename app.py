@@ -1,267 +1,377 @@
-"""
-Forex AI Assistant: Streamlit web app.
 
-Needs forex_ai.py in the same folder (it holds the market-data and signal logic).
-Needs only ANTHROPIC_API_KEY (Streamlit Secrets or an environment variable). Market data: Yahoo Finance.
-"""
-
-import json
-import os
-
-import pandas as pd
 import streamlit as st
+import pandas as pd
+import yfinance as yf
+import plotly.graph_objects as go
+from datetime import datetime, timezone
 
-st.set_page_config(page_title="Forex AI Assistant", page_icon="📈", layout="centered")
-
-KEYS = ("ANTHROPIC_API_KEY",)
-
-
-def secret(name):
-    """Read a value from Streamlit Secrets, falling back to environment variables."""
-    value = None
-    try:
-        if name in st.secrets:
-            value = str(st.secrets[name])
-    except Exception:
-        pass
-    if value is None:
-        value = os.environ.get(name)
-    # Remove stray spaces or quote marks that sneak in when pasting.
-    return value.strip().strip('"').strip("'").strip() if value else value
+from forex_ai import analyze_market
 
 
-# Make the keys visible to the engine before it is imported.
-for _k in KEYS:
-    _v = secret(_k)
-    if _v:
-        os.environ[_k] = _v
+st.set_page_config(
+    page_title="Market Mechanics AI",
+    page_icon="📊",
+    layout="wide",
+)
 
-import forex_ai as fx  # noqa: E402
+st.title("📊 Market Mechanics AI")
+st.caption(
+    "Market structure • SMC • Technical indicators • "
+    "Liquidity • Interactive charts"
+)
 
-# Streamlit keeps imported modules between reruns, so refresh the keys every time.
-fx.ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY")
+st.info(
+    "Educational analysis only. Yahoo Finance data may be delayed or "
+    "unavailable. This app does not execute trades or guarantee outcomes."
+)
 
-TIMEFRAMES = ["M15", "M30", "H1", "H4", "D"]
+SYMBOLS = {
+    "EUR/USD": "EURUSD=X",
+    "GBP/USD": "GBPUSD=X",
+    "USD/JPY": "JPY=X",
+    "USD/CHF": "CHF=X",
+    "AUD/USD": "AUDUSD=X",
+    "NZD/USD": "NZDUSD=X",
+    "USD/CAD": "CAD=X",
+    "EUR/GBP": "EURGBP=X",
+    "EUR/JPY": "EURJPY=X",
+    "GBP/JPY": "GBPJPY=X",
+    "XAU/USD (Gold)": "GC=F",
+    "BTC/USD": "BTC-USD",
+}
 
+with st.sidebar:
+    st.header("Market settings")
 
-def show_ai(text):
-    """Show AI text. Dollar signs are escaped so $ amounts are not turned into math."""
-    st.markdown(text.replace("$", "\\$"))
-
-
-# ---------- access control ----------
-app_password = secret("APP_PASSWORD")
-if app_password and not st.session_state.get("authed"):
-    st.title("📈 Forex AI Assistant")
-    pw = st.text_input("Password", type="password")
-    if pw:
-        if pw == app_password:
-            st.session_state.authed = True
-            st.rerun()
-        else:
-            st.error("Wrong password.")
-    st.stop()
-
-st.title("📈 Forex AI Assistant")
-
-missing = [k for k in KEYS if not os.environ.get(k)]
-if missing:
-    st.error("Missing keys: " + ", ".join(missing))
-    st.markdown(
-        "Add it in **Manage app > Settings > Secrets** and paste this, with your own values:\n\n"
-        "```toml\n"
-        'ANTHROPIC_API_KEY = "sk-ant-..."\n'
-        'APP_PASSWORD = "choose-a-password"\n'
-        "```\n"
-        "Save, then reboot the app."
+    symbol_label = st.selectbox(
+        "Choose market",
+        list(SYMBOLS.keys()),
+        index=0,
     )
-    st.stop()
+    symbol = SYMBOLS[symbol_label]
 
-if not app_password:
-    st.warning(
-        "No password set: anyone with this link can use the app and spend your API credit. "
-        'Add `APP_PASSWORD = "..."` in Secrets to lock it.'
+    interval_label = st.selectbox(
+        "Candle timeframe",
+        ["5m", "15m", "30m", "1h", "1d"],
+        index=1,
     )
+
+    period_options = (
+        ["5d", "1mo"]
+        if interval_label in ["5m", "15m", "30m", "1h"]
+        else ["1mo", "3mo", "6mo", "1y", "2y"]
+    )
+
+    period = st.selectbox(
+        "History",
+        period_options,
+        index=0,
+    )
+
+    candles_to_show = st.slider(
+        "Candles displayed",
+        min_value=30,
+        max_value=300,
+        value=120,
+        step=10,
+    )
+
+    show_emas = st.checkbox("Show EMA 20/50/200", value=True)
+    show_sr = st.checkbox("Show support/resistance", value=True)
+    show_fvgs = st.checkbox("Show recent FVG zones", value=True)
+    show_order_blocks = st.checkbox(
+        "Show order-block candidates", value=True
+    )
+
+    refresh = st.button("🔄 Refresh market data", use_container_width=True)
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def connection_status():
-    try:
-        p = fx.get_live_price("EUR_USD")
-        if "error" in p:
-            return False, p["error"]
-        return True, f"Market data connected (Yahoo Finance). EUR/USD last price {p['price']}"
-    except Exception as e:
-        return False, str(e)
-
-
-ok, msg = connection_status()
-if ok:
-    st.caption(f"✅ {msg}")
-else:
-    st.error("Could not get market data: " + msg)
-    st.markdown(
-        "**Things to try:**\n\n"
-        "- Wait a minute, then reload. Yahoo Finance sometimes refuses shared servers for a short while.\n"
-        "- Use **Manage app > Reboot app** to get a fresh connection.\n"
-        "- If it keeps failing, send me this red message."
+def load_market_data(ticker, selected_period, selected_interval, refresh_key):
+    # refresh_key changes when the user clicks Refresh.
+    frame = yf.download(
+        ticker,
+        period=selected_period,
+        interval=selected_interval,
+        auto_adjust=False,
+        progress=False,
+        threads=False,
     )
-    st.caption("The screens below will not work until this is fixed.")
-st.caption("Educational only, not financial advice. Signals are simple rules and unproven: test on demo.")
-st.caption("Engine version: " + str(getattr(fx, "VERSION", "OLD (upload the newest forex_ai.py)")))
 
-tab_chat, tab_scan, tab_signal, tab_results = st.tabs(["💬 Chat", "🔍 Scan market", "🎯 One market", "📊 Results"])
+    if frame is None or frame.empty:
+        return pd.DataFrame()
 
-# ---------- Chat ----------
-with tab_chat:
-    if "history" not in st.session_state:
-        st.session_state.history = []
-    if not st.session_state.history:
-        st.info('Try: "What\'s the best setup right now?", "Analyze GBP/USD on H4", or "Any high-impact USD news this week?"')
-    for m in st.session_state.history:
-        with st.chat_message(m["role"]):
-            show_ai(m["content"])
-    prompt = st.chat_input("Ask about any market...")
-    if prompt:
-        with st.chat_message("user"):
-            st.markdown(prompt.replace("$", "\\$"))
-        with st.chat_message("assistant"):
-            with st.spinner("Checking the market..."):
-                try:
-                    answer, failed = fx.ask(st.session_state.history, prompt), False
-                except Exception as e:
-                    answer, failed = f"Error: {e}", True
-            show_ai(answer)
-        if not failed:
-            st.session_state.history += [
-                {"role": "user", "content": prompt},
-                {"role": "assistant", "content": answer},
-            ]
-    if st.session_state.history and st.button("Clear chat"):
-        st.session_state.history = []
-        st.rerun()
+    if isinstance(frame.columns, pd.MultiIndex):
+        frame.columns = frame.columns.get_level_values(0)
 
-# ---------- Scan ----------
-with tab_scan:
-    st.write(f"Scans {len(fx.WATCHLIST)} markets: forex pairs, gold, silver, indices and crypto.")
-    tf = st.selectbox("Timeframe", TIMEFRAMES, index=2, key="scan_tf")
-    if st.button("🔍 Scan whole market", type="primary"):
-        with st.spinner("Scanning... this takes about a minute."):
-            try:
-                st.session_state.scan = fx.scan_market(tf)
-                st.session_state.scan_comment = None
-            except Exception as e:
-                st.error(str(e))
-    res = st.session_state.get("scan")
-    if res:
-        sigs = res["signals"]
-        st.caption(
-            f"{res['granularity']}: {res['scanned']} scanned, {len(sigs)} signals, "
-            f"{res['no_trade_count']} no trade."
+    frame.columns = [str(c).lower() for c in frame.columns]
+    needed = ["open", "high", "low", "close"]
+
+    if not all(c in frame.columns for c in needed):
+        return pd.DataFrame()
+
+    return frame.dropna(subset=needed)
+
+
+if refresh:
+    load_market_data.clear()
+
+try:
+    market_data = load_market_data(
+        symbol,
+        period,
+        interval_label,
+        int(refresh),
+    )
+except Exception as exc:
+    st.error(f"Could not retrieve market data: {exc}")
+    st.stop()
+
+if market_data.empty:
+    st.error(
+        "No candles were returned. Yahoo Finance may be temporarily "
+        "unavailable for this symbol or timeframe. Try another market "
+        "or timeframe."
+    )
+    st.stop()
+
+if len(market_data) < 30:
+    st.warning(
+        f"Only {len(market_data)} candles are available. "
+        "At least 30 are needed for the analysis."
+    )
+    st.stop()
+
+try:
+    result = analyze_market(market_data)
+except Exception as exc:
+    st.error(f"Analysis could not be completed: {exc}")
+    st.stop()
+
+chart_data = result["data"].tail(candles_to_show).copy()
+
+last_timestamp = chart_data.index[-1]
+if getattr(last_timestamp, "tzinfo", None) is None:
+    last_timestamp_text = str(last_timestamp)
+else:
+    last_timestamp_text = last_timestamp.strftime("%Y-%m-%d %H:%M:%S %Z")
+
+st.caption(
+    f"Source: Yahoo Finance | Symbol: {symbol} | "
+    f"Latest candle timestamp: {last_timestamp_text}"
+)
+st.caption(
+    "The timestamp is the candle time, not a guarantee that the quote is live."
+)
+
+# Overview
+col1, col2, col3, col4 = st.columns(4)
+
+col1.metric(
+    "Latest close",
+    f"{result['price']:.5f}",
+)
+col2.metric(
+    "Market conditions",
+    result["bias"],
+)
+col3.metric(
+    "RSI (14)",
+    f"{result['rsi']:.2f}",
+)
+col4.metric(
+    "ATR (14)",
+    f"{result['atr']:.5f}",
+)
+
+st.subheader("Interactive candlestick chart")
+
+fig = go.Figure()
+
+fig.add_trace(
+    go.Candlestick(
+        x=chart_data.index,
+        open=chart_data["open"],
+        high=chart_data["high"],
+        low=chart_data["low"],
+        close=chart_data["close"],
+        name=symbol_label,
+    )
+)
+
+if show_emas:
+    for column, color in [
+        ("ema20", "orange"),
+        ("ema50", "royalblue"),
+        ("ema200", "purple"),
+    ]:
+        if column in chart_data:
+            fig.add_trace(
+                go.Scatter(
+                    x=chart_data.index,
+                    y=chart_data[column],
+                    mode="lines",
+                    name=column.upper(),
+                    line=dict(width=1.3, color=color),
+                )
+            )
+
+if show_sr:
+    fig.add_hline(
+        y=result["support"],
+        line_dash="dash",
+        line_color="green",
+        annotation_text="Recent support",
+    )
+    fig.add_hline(
+        y=result["resistance"],
+        line_dash="dash",
+        line_color="red",
+        annotation_text="Recent resistance",
+    )
+
+if show_fvgs:
+    for gap in result["fvgs"]:
+        if gap["index"] in chart_data.index:
+            start = gap["index"]
+        else:
+            start = chart_data.index[0]
+
+        fig.add_shape(
+            type="rect",
+            x0=start,
+            x1=chart_data.index[-1],
+            y0=gap["lower"],
+            y1=gap["upper"],
+            line=dict(width=0),
+            fillcolor=(
+                "rgba(0,180,80,0.14)"
+                if gap["type"] == "Bullish FVG"
+                else "rgba(230,50,50,0.14)"
+            ),
+            layer="below",
         )
-        if res["skipped_unavailable"]:
-            st.caption("No data for (skipped): " + ", ".join(res["skipped_unavailable"]))
-        if sigs:
-            df = pd.DataFrame(
-                [
-                    {
-                        "Market": s["instrument"],
-                        "Signal": s["signal"],
-                        "Score": s["score"],
-                        "Entry": s["entry"],
-                        "Stop-loss": s["sl"],
-                        "Take-profit": s["tp"],
-                        "RSI": s["rsi"],
-                    }
-                    for s in sigs
-                ]
-            )
-            st.dataframe(df, hide_index=True)
-            st.caption("Score ranks how clean the setup is. It is not a chance of winning.")
-            if st.button("🤖 AI commentary on the top 3 (checks news)"):
-                with st.spinner("Reading the economic calendar..."):
-                    try:
-                        st.session_state.scan_comment = fx.ask([], (
-                            "Here are the top rule-based signals from my market scan. Check this week's economic "
-                            "calendar for the currencies involved. For each signal, give 2-3 lines: what the setup "
-                            "is, any news risk, and the main thing that would invalidate it. Keep it short.\n"
-                            + json.dumps(sigs[:3])
-                        ))
-                    except Exception as e:
-                        st.session_state.scan_comment = f"Error: {e}"
-            if st.session_state.get("scan_comment"):
-                show_ai(st.session_state.scan_comment)
-        else:
-            st.info("No signals right now. That is normal: waiting is part of trading.")
 
-# ---------- One market ----------
-with tab_signal:
-    c1, c2 = st.columns(2)
-    pick = c1.selectbox("Market", fx.WATCHLIST)
-    tf2 = c2.selectbox("Timeframe", TIMEFRAMES, index=2, key="one_tf")
-    custom = st.text_input("Or type another market (e.g. USD_ZAR)", "")
-    if st.button("🎯 Get signal", type="primary"):
-        with st.spinner("Analyzing..."):
-            try:
-                st.session_state.sig = fx.get_signal(custom.strip() or pick, tf2)
-                st.session_state.sig_comment = None
-            except Exception as e:
-                st.session_state.sig = None
-                st.error(str(e))
-    sig = st.session_state.get("sig")
-    if sig:
-        title = f"{sig['instrument']} ({sig['granularity']})"
-        if sig["signal"] == "BUY":
-            st.success(f"BUY  {title}   setup score {sig['score']}/100")
-        elif sig["signal"] == "SELL":
-            st.error(f"SELL  {title}   setup score {sig['score']}/100")
-        else:
-            st.info(f"NO TRADE  {title}: {sig['reason']}")
-        if sig["signal"] != "NO TRADE":
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Entry", sig["entry"])
-            m2.metric("Stop-loss", sig["sl"], help=sig["sl_distance"])
-            m3.metric("Take-profit", sig["tp"], help=sig["tp_distance"])
-            st.caption(
-                f"Stop {sig['sl_distance']}, target {sig['tp_distance']}, risk:reward {sig['rr']}. "
-                f"Trend {sig['trend']}, RSI {sig['rsi']}."
-            )
-        if st.button("🤖 Explain with AI (checks news)"):
-            with st.spinner("Reading the economic calendar..."):
-                try:
-                    st.session_state.sig_comment = fx.ask([], (
-                        "Here is a rule-based signal. Briefly explain it, check this week's economic calendar for "
-                        "the currencies involved, and warn me about any news risk. Keep it short.\n" + json.dumps(sig)
-                    ))
-                except Exception as e:
-                    st.session_state.sig_comment = f"Error: {e}"
-        if st.session_state.get("sig_comment"):
-            show_ai(st.session_state.sig_comment)
+if show_order_blocks:
+    for block in result["order_blocks"]:
+        if block["index"] not in chart_data.index:
+            continue
 
-# ---------- Results ----------
-with tab_results:
-    st.write("Checks every logged signal against the candles that came after it: did it hit take-profit or stop-loss?")
-    if st.button("📊 Check results", type="primary"):
-        with st.spinner("Checking..."):
-            try:
-                st.session_state.results = fx.results_data() or "none"
-            except Exception as e:
-                st.session_state.results = None
-                st.error(str(e))
-    d = st.session_state.get("results")
-    if d == "none":
-        st.info("No signals logged yet. Run a scan first.")
-    elif d:
-        a, b, c = st.columns(3)
-        a.metric("Signals", d["total"])
-        b.metric("Wins / Losses", f"{d['wins']} / {d['losses']}")
-        c.metric("Still open", d["open"])
-        if d["win_rate"] is not None:
-            st.metric("Win rate (closed trades)", f"{d['win_rate']:.0f}%", help="Net result in R below")
-            st.write(f"**Net result: {d['net_r']:+.1f} R** (1 R = the amount risked on one trade)")
-        st.dataframe(pd.DataFrame(list(reversed(d["rows"]))), hide_index=True)
-        st.caption("Uses mid prices and ignores spread, so real results would be slightly worse.")
-    if os.path.exists(fx.SIGNALS_FILE):
-        with open(fx.SIGNALS_FILE, "rb") as fh:
-            st.download_button("⬇️ Download signal log (CSV)", fh.read(), file_name="signals_log.csv", mime="text/csv")
-    st.caption("On Streamlit Cloud the log is wiped when the app restarts. Download it to keep your history.")
+        fig.add_shape(
+            type="rect",
+            x0=block["index"],
+            x1=chart_data.index[-1],
+            y0=block["lower"],
+            y1=block["upper"],
+            line=dict(width=1, dash="dot"),
+            fillcolor=(
+                "rgba(0,180,80,0.08)"
+                if block["type"].startswith("Bullish")
+                else "rgba(230,50,50,0.08)"
+            ),
+            layer="below",
+        )
+
+fig.update_layout(
+    height=620,
+    xaxis_rangeslider_visible=False,
+    template="plotly_dark",
+    margin=dict(l=10, r=10, t=35, b=10),
+    legend=dict(orientation="h", y=1.02),
+    hovermode="x unified",
+)
+
+st.plotly_chart(fig, use_container_width=True)
+
+# Market interpretation
+left, right = st.columns(2)
+
+with left:
+    st.subheader("Trend and confluence")
+    st.write(f"**Overall conditions:** {result['bias']}")
+    st.write(
+        f"**Descriptive confluence score:** "
+        f"{result['confluence_score']}/100"
+    )
+    st.caption(
+        "This score measures agreement among three simple trend checks. "
+        "It is not a probability of a profitable trade."
+    )
+
+    for item in result["observations"]:
+        st.write(f"• {item}")
+
+    st.write(f"**RSI interpretation:** {result['rsi_state']}")
+    st.write(f"**MACD:** {result['macd']:.6f}")
+    st.write(f"**MACD signal:** {result['macd_signal']:.6f}")
+
+with right:
+    st.subheader("Key price levels")
+    st.write(f"**Recent support:** {result['support']:.5f}")
+    st.write(f"**Recent resistance:** {result['resistance']:.5f}")
+
+    st.write("**Liquidity levels**")
+    if result["liquidity"]["levels"]:
+        for item in result["liquidity"]["levels"][-8:]:
+            st.write(f"• {item['type']}: {item['price']:.5f}")
+    else:
+        st.write("No clear equal-high/equal-low levels detected.")
+
+    st.write("**Possible liquidity sweeps**")
+    if result["liquidity"]["sweeps"]:
+        for item in result["liquidity"]["sweeps"]:
+            st.write(f"• {item['type']} near {item['level']:.5f}")
+    else:
+        st.write("No sweep detected in the latest candle.")
+
+st.subheader("Market structure events")
+events = result["structure_events"]
+
+if events.empty:
+    st.write("No recent BOS or CHoCH events detected.")
+else:
+    st.dataframe(
+        events.rename(
+            columns={
+                "close": "Closing price",
+                "structure_event": "Structure event",
+            }
+        ),
+        use_container_width=True,
+    )
+
+st.subheader("Fair Value Gaps")
+if result["fvgs"]:
+    fvg_table = pd.DataFrame(result["fvgs"])
+    fvg_table["index"] = fvg_table["index"].astype(str)
+    st.dataframe(fvg_table, use_container_width=True)
+else:
+    st.write("No FVGs detected.")
+
+st.subheader("Order-block candidates")
+if result["order_blocks"]:
+    ob_table = pd.DataFrame(result["order_blocks"])
+    ob_table["index"] = ob_table["index"].astype(str)
+    st.dataframe(ob_table, use_container_width=True)
+else:
+    st.write("No order-block candidates detected.")
+
+with st.expander("View candle data"):
+    st.dataframe(chart_data, use_container_width=True)
+
+with st.expander("Data and methodology"):
+    st.write(
+        "Yahoo Finance is the selected initial data source. Its forex "
+        "quotes may be delayed, aggregated, or unavailable. This version "
+        "does not connect to a broker, verify order-book liquidity, "
+        "identify actual institutional orders, or use a trained AI model."
+    )
+    st.write(
+        "SMC zones and structure events are heuristic estimates from "
+        "historical OHLC candles. They may change as more candles arrive."
+    )
+
+st.caption(
+    "Market Mechanics AI • Educational market research • "
+    "Always verify chart data and analysis independently."
+)
