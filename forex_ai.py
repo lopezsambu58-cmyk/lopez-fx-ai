@@ -65,6 +65,7 @@ OTHER_MARKETS = [
 ]
 WATCHLIST = FOREX_PAIRS + OTHER_MARKETS
 
+VERSION = "2"
 LAST_PRICE_ERROR = None  # the most recent reason a price request failed
 
 NOT_FOREX = {"XAU", "XAG", "XPT", "XPD", "XCU", "BTC", "ETH", "LTC", "BCH"}
@@ -280,13 +281,18 @@ def get_prices(instruments):
                 except RuntimeError as e2:
                     LAST_PRICE_ERROR = str(e2)
         for p in prices:
-            if p.get("bids") and p.get("asks"):
-                out[p["instrument"]] = {
-                    "bid": float(p["bids"][0]["price"]),
-                    "ask": float(p["asks"][0]["price"]),
-                    "time": p.get("time"),
-                    "tradeable": p.get("tradeable", True),
-                }
+            # When a market is closed OANDA may only give the closeout (last) prices.
+            bid = p["bids"][0]["price"] if p.get("bids") else p.get("closeoutBid")
+            ask = p["asks"][0]["price"] if p.get("asks") else p.get("closeoutAsk")
+            if bid is None or ask is None:
+                LAST_PRICE_ERROR = f"OANDA returned no bid/ask for {p.get('instrument')} (status: {p.get('status')})"
+                continue
+            out[p["instrument"]] = {
+                "bid": float(bid),
+                "ask": float(ask),
+                "time": p.get("time"),
+                "tradeable": p.get("tradeable", True),
+            }
     return out
 
 
@@ -296,7 +302,7 @@ def get_live_price(instrument):
     inst = norm_instrument(instrument)
     q = get_prices([inst]).get(inst)
     if not q:
-        why = f" OANDA said: {LAST_PRICE_ERROR}" if LAST_PRICE_ERROR else ""
+        why = f" OANDA said: {LAST_PRICE_ERROR}" if LAST_PRICE_ERROR else " OANDA sent back an empty answer."
         return {"error": f"No price for {inst}. Check the name or whether your account offers it.{why}"}
     return {
         "instrument": inst,
