@@ -2,7 +2,7 @@
 Forex AI Assistant: Streamlit web app.
 
 Needs forex_ai.py in the same folder (it holds the market-data and signal logic).
-Keys are read from Streamlit Secrets (see README) or from environment variables.
+Needs only ANTHROPIC_API_KEY (Streamlit Secrets or an environment variable). Market data: Yahoo Finance.
 """
 
 import json
@@ -13,7 +13,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Forex AI Assistant", page_icon="📈", layout="centered")
 
-KEYS = ("ANTHROPIC_API_KEY", "OANDA_API_KEY", "OANDA_ACCOUNT_ID")
+KEYS = ("ANTHROPIC_API_KEY",)
 
 
 def secret(name):
@@ -40,8 +40,6 @@ import forex_ai as fx  # noqa: E402
 
 # Streamlit keeps imported modules between reruns, so refresh the keys every time.
 fx.ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY")
-fx.OANDA_KEY = os.environ.get("OANDA_API_KEY")
-fx.OANDA_ACCOUNT = os.environ.get("OANDA_ACCOUNT_ID")
 
 TIMEFRAMES = ["M15", "M30", "H1", "H4", "D"]
 
@@ -70,11 +68,9 @@ missing = [k for k in KEYS if not os.environ.get(k)]
 if missing:
     st.error("Missing keys: " + ", ".join(missing))
     st.markdown(
-        "Add them in **Manage app > Settings > Secrets** and paste this, with your own values:\n\n"
+        "Add it in **Manage app > Settings > Secrets** and paste this, with your own values:\n\n"
         "```toml\n"
         'ANTHROPIC_API_KEY = "sk-ant-..."\n'
-        'OANDA_API_KEY = "your-oanda-demo-token"\n'
-        'OANDA_ACCOUNT_ID = "101-001-1234567-001"\n'
         'APP_PASSWORD = "choose-a-password"\n'
         "```\n"
         "Save, then reboot the app."
@@ -94,7 +90,7 @@ def connection_status():
         p = fx.get_live_price("EUR_USD")
         if "error" in p:
             return False, p["error"]
-        return True, f"OANDA demo connected. EUR/USD bid {p['bid']} / ask {p['ask']}"
+        return True, f"Market data connected (Yahoo Finance). EUR/USD last price {p['price']}"
     except Exception as e:
         return False, str(e)
 
@@ -103,15 +99,13 @@ ok, msg = connection_status()
 if ok:
     st.caption(f"✅ {msg}")
 else:
-    st.error("Could not connect to OANDA: " + msg)
-    acct = os.environ.get("OANDA_ACCOUNT_ID", "")
-    hints = [
-        "Use your **demo (fxTrade Practice)** details. Demo account IDs start with `101-`"
-        + (f" (yours starts with `{acct[:4]}`)." if acct and not acct.startswith("101-") else "."),
-        "Create the token while logged in to the **demo** account: My Account > Manage API Access.",
-        "Paste only the token itself into Secrets, with no spaces. Then reboot the app.",
-    ]
-    st.markdown("**Things to check:**\n\n" + "\n".join("- " + h for h in hints))
+    st.error("Could not get market data: " + msg)
+    st.markdown(
+        "**Things to try:**\n\n"
+        "- Wait a minute, then reload. Yahoo Finance sometimes refuses shared servers for a short while.\n"
+        "- Use **Manage app > Reboot app** to get a fresh connection.\n"
+        "- If it keeps failing, send me this red message."
+    )
     st.caption("The screens below will not work until this is fixed.")
 st.caption("Educational only, not financial advice. Signals are simple rules and unproven: test on demo.")
 st.caption("Engine version: " + str(getattr(fx, "VERSION", "OLD (upload the newest forex_ai.py)")))
@@ -166,7 +160,7 @@ with tab_scan:
             f"{res['no_trade_count']} no trade."
         )
         if res["skipped_unavailable"]:
-            st.caption("Not available on your account (skipped): " + ", ".join(res["skipped_unavailable"]))
+            st.caption("No data for (skipped): " + ", ".join(res["skipped_unavailable"]))
         if sigs:
             df = pd.DataFrame(
                 [
