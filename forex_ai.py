@@ -65,6 +65,8 @@ OTHER_MARKETS = [
 ]
 WATCHLIST = FOREX_PAIRS + OTHER_MARKETS
 
+LAST_PRICE_ERROR = None  # the most recent reason a price request failed
+
 NOT_FOREX = {"XAU", "XAG", "XPT", "XPD", "XCU", "BTC", "ETH", "LTC", "BCH"}
 
 # ---- Signal rules (simple and fixed, so the same data always gives the same signal) ----
@@ -262,18 +264,21 @@ def fetch_ohlc(inst, gran, count):
 
 def get_prices(instruments):
     """Live prices for many instruments. Missing/unavailable ones are simply left out."""
+    global LAST_PRICE_ERROR
+    LAST_PRICE_ERROR = None
     out = {}
     for i in range(0, len(instruments), 20):
         chunk = instruments[i:i + 20]
         try:
             prices = oanda_get(f"/v3/accounts/{OANDA_ACCOUNT}/pricing", {"instruments": ",".join(chunk)})["prices"]
-        except RuntimeError:
+        except RuntimeError as e:
+            LAST_PRICE_ERROR = str(e)
             prices = []  # one bad name can fail the batch, so retry one by one
             for inst in chunk:
                 try:
                     prices += oanda_get(f"/v3/accounts/{OANDA_ACCOUNT}/pricing", {"instruments": inst})["prices"]
-                except RuntimeError:
-                    pass
+                except RuntimeError as e2:
+                    LAST_PRICE_ERROR = str(e2)
         for p in prices:
             if p.get("bids") and p.get("asks"):
                 out[p["instrument"]] = {
@@ -291,7 +296,8 @@ def get_live_price(instrument):
     inst = norm_instrument(instrument)
     q = get_prices([inst]).get(inst)
     if not q:
-        return {"error": f"No price for {inst}. Check the name or whether your account offers it."}
+        why = f" OANDA said: {LAST_PRICE_ERROR}" if LAST_PRICE_ERROR else ""
+        return {"error": f"No price for {inst}. Check the name or whether your account offers it.{why}"}
     return {
         "instrument": inst,
         "bid": q["bid"],
@@ -478,7 +484,7 @@ def scan_market(granularity="H1", top_n=None):
     gran = norm_gran(granularity)
     prices = get_prices(WATCHLIST)
     if not prices:
-        raise RuntimeError("Could not get any prices from OANDA.")
+        raise RuntimeError("Could not get any prices from OANDA. " + (LAST_PRICE_ERROR or ""))
     skipped = [i for i in WATCHLIST if i not in prices]
     todo = [i for i in WATCHLIST if i in prices]
 
